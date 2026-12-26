@@ -3,16 +3,20 @@ package integration_test
 import (
 	"testing"
 
+	"github.com/dvzrio/nektar/internal/allocator"
+
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 )
 
-func TestGatewayAPI(t *testing.T) {
+func apiClient(t *testing.T) client.Client {
+	t.Helper()
 	env := &envtest.Environment{CRDDirectoryPaths: []string{"../../charts/nektar/crds"}, ErrorIfCRDPathMissing: true}
 	cfg, err := env.Start()
 	if err != nil {
@@ -31,6 +35,48 @@ func TestGatewayAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return c
+}
+
+func TestAPI(t *testing.T) {
+	c := apiClient(t)
+	t.Run("LeaseRace", func(t *testing.T) { testLeaseRace(t, c) })
+	t.Run("Gateway", func(t *testing.T) { testGateway(t, c) })
+}
+func testLeaseRace(t *testing.T, c client.Client) {
+	ctx := t.Context()
+	results := make(chan error, 2)
+	for _, node := range []string{"one", "two"} {
+		spec := api.AddressLeaseSpec{
+			Scope: "account/region/tgw", GatewayRef: api.GatewayReference{Namespace: "default", Name: "lab", UID: "gateway"},
+			NodeRef: api.NodeReference{Name: node, UID: "uid-" + types.UID(node)}, AssignmentGeneration: 1,
+			ApplianceOuterAddress: "10.0.0.1", ConnectAttachmentID: "tgw-attach-00000000000000001", LocalASN: 65010,
+		}
+		lease, err := allocator.Next("cluster", "169.254.0.0/28", spec, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { results <- c.Create(ctx, lease) }()
+	}
+	a, b := <-results, <-results
+	if a != nil {
+		a, b = b, a
+	}
+	if a != nil || !apierrors.IsAlreadyExists(b) {
+		t.Fatalf("race results: %v, %v", a, b)
+	}
+	var saved api.NektarAddressLeaseList
+	if err := c.List(ctx, &saved); err != nil || len(saved.Items) != 1 {
+		t.Fatalf("lease count %d: %v", len(saved.Items), err)
+	}
+	lease := &saved.Items[0]
+	lease.Spec.InsideCIDR = "169.254.100.8/29"
+	if err := c.Update(ctx, lease); !apierrors.IsInvalid(err) {
+		t.Fatalf("reservation changed: %v", err)
+	}
+}
+
+func testGateway(t *testing.T, c client.Client) {
 	gateway := &api.NektarGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
 		Spec: api.GatewaySpec{
