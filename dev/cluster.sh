@@ -103,6 +103,7 @@ case "$1" in
         ;;
     test)
         check_tunnels
+        . ./dev/scenarios/ecmp.sh
         ;;
     down)
         for id in $(docker ps -q --filter 'name=^/nektar-(client|router)$' --filter "label=nektar.checkout=$PWD"); do

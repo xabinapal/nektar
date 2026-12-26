@@ -33,4 +33,8 @@ The lab includes an echo Service, a router with a GRE tunnel to each node
 and a client on a separate Docker network. Keep `203.0.113.0/24` available
 for the client network. Run `make test-kind` to check connectivity.
 
+Each node advertises the same VIP to BIRD over two BGP sessions. The test
+checks TCP and UDP flows on both paths, session loss, route withdrawal
+and recovery. It runs locally without AWS.
+
 [Apache License 2.0](LICENSE)
