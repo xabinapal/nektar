@@ -41,6 +41,14 @@ sessions() {
     [ "$(router birdc show protocols | grep -c Established)" -eq "$1" ]
 }
 
+ecmp() {
+    router ip -j route show exact "$vip/32" | jq -e '
+        length == 1 and .[0].protocol == "bird" and
+        (.[0].nexthops // [] | map([.dev, .gateway, .weight]) | sort) ==
+        [["gre1", "169.254.100.1", 1], ["gre2", "169.254.100.9", 1]]
+    ' >/dev/null
+}
+
 # Never adopt or tear down another checkout's cluster.
 network=$(docker network ls --filter 'name=^nektar$' --format '{{.Name}}')
 if [ -n "$network" ]; then
@@ -79,6 +87,9 @@ case "$1" in
         kubectl wait --for=condition=Ready pod/echo --timeout=2m
         kubectl wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}'="$vip" service/echo --timeout=1m
         wait_for sessions 4
+        check_tunnels
+        kubectl apply -f dev/cilium/advertisement.yaml
+        wait_for ecmp
         ;;
     status)
         [ -s "$KUBECONFIG" ] || { echo "Run make dev-up first" >&2; exit 1; }
