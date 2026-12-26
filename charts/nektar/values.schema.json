@@ -1,0 +1,40 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["controller", "agent", "imagePullPolicy"],
+  "properties": {
+    "controller": {
+      "type": "object",
+      "required": ["replicas", "image", "serviceAccount"],
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 1 },
+        "image": { "$ref": "#/definitions/image" },
+        "serviceAccount": {
+          "type": "object",
+          "properties": { "annotations": { "type": "object", "additionalProperties": { "type": "string" } } }
+        },
+        "env": { "type": "array", "items": { "type": "object", "required": ["name"] } }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "required": ["image", "nodeSelector"],
+      "properties": {
+        "image": { "$ref": "#/definitions/image" },
+        "nodeSelector": { "type": "object", "minProperties": 1, "additionalProperties": { "type": "string" } },
+        "tolerations": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "imagePullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+  },
+  "definitions": {
+    "image": {
+      "type": "object",
+      "required": ["repository", "tag"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" }
+      }
+    }
+  }
+}

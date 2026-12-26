@@ -1,2 +1,3 @@
 Nektar chart {{ .Chart.Version }} targets application {{ .Chart.AppVersion }}.
-This development chart installs no Kubernetes resources.
+Inspect assignments with kubectl get nektartunnels and kubectl get nektargateways -A.
+Delete Gateways and wait for finalization before uninstalling. Helm retains CRDs.

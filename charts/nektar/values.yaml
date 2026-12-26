@@ -1,0 +1,18 @@
+controller:
+  replicas: 2
+  image:
+    repository: ghcr.io/dvzrio/nektar-controller
+    tag: ""
+  serviceAccount:
+    annotations: {}
+  env: []
+
+agent:
+  image:
+    repository: ghcr.io/dvzrio/nektar-agent
+    tag: ""
+  nodeSelector:
+    nektar.dvzr.io/gateway-candidate: "true"
+  tolerations: []
+
+imagePullPolicy: IfNotPresent
