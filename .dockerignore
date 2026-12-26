@@ -1,0 +1,7 @@
+# Send only the inputs used by the source build.
+**
+!Makefile
+!go.mod
+!go.sum
+!cmd/**/*.go
+!internal/**/*.go

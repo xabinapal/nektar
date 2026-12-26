@@ -12,6 +12,7 @@ BINARIES := $(addprefix bin/nektar-,$(COMMANDS))
 
 BUILD_DATE ?= unknown
 COMMIT ?= unknown
+IMAGE_PLATFORMS ?= linux/amd64
 VERSION ?= dev
 
 BUILDINFO_PACKAGE := github.com/dvzrio/nektar/internal/buildinfo
@@ -22,6 +23,7 @@ SHA256 := $(shell command -v sha256sum 2>/dev/null || printf 'shasum -a 256')
 
 .PHONY: help bootstrap fmt fmt-check lint security module-check
 .PHONY: test test-unit test-integration build build-controller build-agent verify ci clean
+.PHONY: image image-controller image-agent image-check
 
 help: ## Show the canonical repository commands.
 	@awk 'BEGIN {FS = ":.*## "; print "Nektar development commands:"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-22s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -70,6 +72,25 @@ $(BINARIES): bin/nektar-%:
 
 %.sha256: %
 	@cd "$(@D)" && checksum="$$($(SHA256) -- "$(<F)")" && printf '%s\n' "$$checksum" > "$(@F)"
+
+image: $(addprefix image-,$(COMMANDS)) ## Build and load the Controller and Agent images.
+image-controller: ## Build the Controller image.
+image-agent: ## Build the Agent image.
+
+$(addprefix image-,$(COMMANDS)): image-%:
+	@docker buildx build --target source --platform "$(IMAGE_PLATFORMS)" \
+		--build-arg COMMAND="$*" --build-arg VERSION="$(VERSION)" \
+		--build-arg COMMIT="$(COMMIT)" --build-arg BUILD_DATE="$(BUILD_DATE)" \
+		--load -t "nektar-$*:$(VERSION)" .
+
+image-check: image ## Run the Controller and Agent images and verify their build identities.
+	@set -eu; for command in $(COMMANDS); do \
+		name="nektar-$$command"; \
+		actual="$$(docker run --rm --network none --read-only --platform "$(IMAGE_PLATFORMS)" "$$name:$(VERSION)")"; \
+		test "$$actual" = "$$name $(VERSION) commit=$(COMMIT) build_date=$(BUILD_DATE)" || \
+			{ echo "Unexpected metadata for $$name: $$actual" >&2; exit 1; }; \
+		echo "$$actual"; \
+	done
 
 verify: fmt-check module-check lint test build ## Check sources, dependencies, tests and builds.
 
