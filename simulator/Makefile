@@ -9,10 +9,18 @@ VERSION ?= dev
 
 NAME := nektar-tgw-simulator
 
-.PHONY: help build image clean
+.PHONY: help verify build image clean
 
 help: ## Show simulator commands.
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+verify: ## Check formatting, dependencies and the EC2 contract.
+	@test -z "$$(gofmt -l *.go)"
+	@go mod tidy -diff
+	@go mod verify
+	@go vet ./...
+	@go test -race ./...
+	@$(MAKE) build
 
 build: ## Build the TGW Simulator.
 	@mkdir -p bin
