@@ -1,0 +1,26 @@
+imagePullPolicy: Never
+controller:
+  image:
+    repository: nektar-controller
+    tag: dev
+  env:
+    - name: AWS_REGION
+      value: eu-west-1
+    - name: AWS_ENDPOINT_URL_EC2
+      value: http://connect.nektar-system.svc:8080
+    - name: AWS_EC2_METADATA_DISABLED
+      value: "true"
+    - name: AWS_ACCESS_KEY_ID
+      value: local
+    - name: AWS_SECRET_ACCESS_KEY
+      value: local
+    - name: AWS_MAX_ATTEMPTS
+      value: "1"
+agent:
+  image:
+    repository: nektar-agent
+    tag: dev
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule

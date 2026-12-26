@@ -1,0 +1,15 @@
+apiVersion: nektar.dvzr.io/v1alpha1
+kind: NektarGateway
+metadata:
+  name: lab
+  namespace: nektar-system
+spec:
+  aws:
+    transitGatewayID: tgw-0123456789abcdef0
+    transportAttachmentID: tgw-attach-0123456789abcdef0
+  placement:
+    nodeSelector:
+      matchLabels:
+        nektar.dvzr.io/gateway-candidate: "true"
+  bgp:
+    localASN: 65010

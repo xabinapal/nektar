@@ -54,6 +54,7 @@ network=$(docker network ls --filter 'name=^nektar$' --format '{{.Name}}')
 if [ -n "$network" ]; then
     owner=$(docker network inspect nektar -f '{{index .Labels "nektar.checkout"}}')
     [ "$owner" = "$PWD" ] || { echo "Docker network nektar belongs to another checkout" >&2; exit 1; }
+    [ "$1" != up ] || { echo "Lab already exists. Run make dev-down before rebuilding it." >&2; exit 1; }
 else
     [ "$1" != down ] || exit 0
     [ "$1" = up ] || { echo "Run make dev-up first" >&2; exit 1; }
@@ -66,12 +67,8 @@ clients=$(docker network ls -q --filter 'name=^nektar-clients$' --filter "label=
 case "$1" in
     up)
         mkdir -p .local
-        if ! docker container inspect nektar-control-plane >/dev/null 2>&1; then
-            run_kind create cluster --name nektar --config dev/kind/cluster.yaml \
-                --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
-        else
-            run_kind export kubeconfig --name nektar
-        fi
+        run_kind create cluster --name nektar --config dev/kind/cluster.yaml \
+            --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
         gateway=$(docker inspect -f '{{.NetworkSettings.Networks.nektar.IPAddress}}' nektar-control-plane)
         helm upgrade --install cilium oci://quay.io/cilium/charts/cilium \
             --version 1.20.6 --namespace kube-system --values dev/cilium/values.yaml \
@@ -90,12 +87,24 @@ case "$1" in
         check_tunnels
         kubectl apply -f dev/cilium/advertisement.yaml
         wait_for ecmp
+
+        # Two host-networked Controller replicas need two schedulable nodes.
+        kubectl taint node nektar-control-plane node-role.kubernetes.io/control-plane:NoSchedule-
+        platform="linux/$(docker version --format '{{.Server.Arch}}')"
+        make image VERSION=dev IMAGE_PLATFORMS="$platform"
+        make -C simulator image VERSION=dev IMAGE_PLATFORMS="$platform"
+        run_kind load docker-image --name nektar nektar-controller:dev nektar-agent:dev nektar-tgw-simulator:dev
+        kubectl label nodes --all nektar.dvzr.io/gateway-candidate=true --overwrite
+        helm upgrade --install nektar charts/nektar --namespace nektar-system --create-namespace \
+            --values dev/kind/values.yaml --wait --timeout 2m
         ;;
     status)
         [ -s "$KUBECONFIG" ] || { echo "Run make dev-up first" >&2; exit 1; }
         kubectl get nodes -o wide
         kubectl -n kube-system get pods -o wide
         kubectl get pod/echo service/echo -o wide
+        kubectl -n nektar-system get pods,leases,nektargateways -o wide
+        kubectl get nektartunnels
         router ip -br addr
         router birdc show protocols
         router birdc show route all
@@ -103,6 +112,7 @@ case "$1" in
         ;;
     test)
         check_tunnels
+        . ./tests/e2e/operator.sh
         . ./dev/scenarios/ecmp.sh
         ;;
     down)

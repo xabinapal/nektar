@@ -168,5 +168,5 @@ dev-status: ## Inspect the local Kind environment.
 dev-down: ## Remove the local Kind environment.
 	@sh dev/cluster.sh down
 
-test-kind: ## Test Service connectivity in the local Kind environment.
+test-kind: ## Test operator reconciliation and multipath forwarding in Kind.
 	@sh dev/cluster.sh test
