@@ -107,7 +107,7 @@ $(addprefix image-,$(COMMANDS)): image-%:
 image-check: image ## Run the Controller and Agent images and verify their build identities.
 	@set -eu; for command in $(COMMANDS); do \
 		name="nektar-$$command"; \
-		actual="$$(docker run --rm --network none --read-only --platform "$(IMAGE_PLATFORMS)" "$$name:$(VERSION)")"; \
+		actual="$$(docker run --rm --network none --read-only --platform "$(IMAGE_PLATFORMS)" "$$name:$(VERSION)" --version)"; \
 		test "$$actual" = "$$name $(VERSION) commit=$(COMMIT) build_date=$(BUILD_DATE)" || \
 			{ echo "Unexpected metadata for $$name: $$actual" >&2; exit 1; }; \
 		echo "$$actual"; \
