@@ -1,12 +1,24 @@
 # Nektar
 
-Nektar is a Kubernetes networking operator in development. Its goal is to
-connect selected Service addresses to AWS Transit Gateway Connect while
-Cilium handles Service translation, policy and BGP.
+Nektar is a Kubernetes operator in development for AWS Transit Gateway
+Connect. Its goal is to use Cilium BGP to advertise the same Service IP
+from multiple gateway nodes for equal-cost multipath routing (ECMP).
 
-This repository is at the foundation stage (W0). There is no installable
-operator or verified network path yet.
+The Controller and Agent currently print build information and exit.
 
-## License
+Run `make bootstrap` and `make verify` with Go 1.27.5. On Linux, the race
+detector requires cgo and a C compiler. See `make help` for all available
+targets.
 
-Nektar is licensed under the [Apache License 2.0](LICENSE).
+Build the development-only TGW Simulator with `make -C simulator build`
+or its container image with `make -C simulator image`.
+
+## Releases
+
+Run `make release-image-check` and `make chart` to rehearse packaging locally.
+Release Please manages two release PRs. Application tags (`vX.Y.Z`) publish
+the Controller and Agent together. Chart tags (`chart-vX.Y.Z`) publish
+`oci://ghcr.io/dvzrio/charts/nektar`. Review and set `appVersion` manually
+when the chart is ready to target a different application release.
+
+[Apache License 2.0](LICENSE)
