@@ -43,7 +43,8 @@ jobs:
             go.sum
       - run: make bootstrap
       - run: make ci
-      - name: set up helm
+      - &setup-helm
+        name: set up helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v4.1.4
@@ -77,6 +78,26 @@ jobs:
           IMAGE_PLATFORMS: ${{ matrix.platform }}
           COMMIT: ${{ github.sha }}
         run: make image-check BUILD_DATE="$(git show -s --format=%cI HEAD)"
+
+  kind:
+    name: check local environment
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *setup-go
+      - *setup-helm
+      - name: set up kubectl
+        uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        with:
+          version: v1.36.4
+      - run: make dev-up
+      - run: make test-kind
+      - if: always()
+        run: make dev-status
+      - if: always()
+        run: make dev-down
 
   snapshot:
     name: rehearse production packaging
