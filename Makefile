@@ -7,6 +7,8 @@ GO_SOURCE_DIRS := cmd internal tests
 GOLANGCI_LINT := github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 OSV_SCANNER := github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
 ACTIONLINT := github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+GORELEASER := github.com/goreleaser/goreleaser/v2@v2.20.1
+SYFT := github.com/anchore/syft/cmd/syft@v1.57.1
 
 COMMANDS := controller agent
 BINARIES := $(addprefix bin/nektar-,$(COMMANDS))
@@ -14,6 +16,7 @@ BINARIES := $(addprefix bin/nektar-,$(COMMANDS))
 BUILD_DATE ?= unknown
 COMMIT ?= unknown
 IMAGE_PLATFORMS ?= linux/amd64
+IMAGE_BUILD := --target source
 VERSION ?= dev
 
 BUILDINFO_PACKAGE := github.com/dvzrio/nektar/internal/buildinfo
@@ -21,10 +24,14 @@ BUILD_LDFLAGS := -X $(BUILDINFO_PACKAGE).version=$(VERSION) \
 	-X $(BUILDINFO_PACKAGE).commit=$(COMMIT) \
 	-X $(BUILDINFO_PACKAGE).buildDate=$(BUILD_DATE)
 SHA256 := $(shell command -v sha256sum 2>/dev/null || printf 'shasum -a 256')
+RELEASE_DIR := dist/app
+RELEASE_BINARIES := $(foreach cmd,$(COMMANDS),$(addprefix $(RELEASE_DIR)/nektar-$(cmd)_$(VERSION)_linux_,amd64 arm64))
+RELEASE_ARTIFACTS := $(RELEASE_BINARIES) $(addsuffix .sbom.json,$(RELEASE_BINARIES))
 
 .PHONY: help bootstrap fmt fmt-check lint security module-check
 .PHONY: test test-unit test-integration build build-controller build-agent verify ci clean
 .PHONY: image image-controller image-agent image-check
+.PHONY: chart release-check release-binaries release-snapshot release-checksums release-image-check
 
 help: ## Show the canonical repository commands.
 	@awk 'BEGIN {FS = ":.*## "; print "Nektar development commands:"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-22s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -80,7 +87,7 @@ image-controller: ## Build the Controller image.
 image-agent: ## Build the Agent image.
 
 $(addprefix image-,$(COMMANDS)): image-%:
-	@docker buildx build --target source --platform "$(IMAGE_PLATFORMS)" \
+	@docker buildx build $(IMAGE_BUILD) --platform "$(IMAGE_PLATFORMS)" \
 		--build-arg COMMAND="$*" --build-arg VERSION="$(VERSION)" \
 		--build-arg COMMIT="$(COMMIT)" --build-arg BUILD_DATE="$(BUILD_DATE)" \
 		--load -t "nektar-$*:$(VERSION)" .
@@ -93,6 +100,45 @@ image-check: image ## Run the Controller and Agent images and verify their build
 			{ echo "Unexpected metadata for $$name: $$actual" >&2; exit 1; }; \
 		echo "$$actual"; \
 	done
+
+chart: ## Check chart release metadata, lint, render and package the Helm chart.
+	@helm lint --strict charts/nektar
+	@jq -e '.packages["charts/nektar"]["release-type"] == "helm"' charts/release-please-config.json >/dev/null
+	@set -e; version="$$(jq -er '.["charts/nektar"]' charts/release-please-manifest.json)"; \
+		metadata="$$(helm show chart charts/nektar)"; \
+		echo "$$metadata" | grep -Fxq "version: $$version" || \
+			{ echo "Chart version does not match the release manifest" >&2; exit 1; }; \
+		if [ "$$version" != 0.0.0 ]; then \
+			echo "$$metadata" | awk '/^appVersion: / { ok = $$2 != "" && $$2 != "0.0.0" } END { exit !ok }' || \
+				{ echo "Select a compatible appVersion before releasing the chart" >&2; exit 1; }; \
+		fi
+	@helm template nektar charts/nektar >/dev/null
+	@helm package charts/nektar --destination dist/charts
+
+release-check: ## Validate the application release configuration without publishing.
+	@go run $(GORELEASER) check
+	@jq -e '.packages["."]["release-type"] == "go"' release-please-config.json >/dev/null
+	@jq -e '.["."] | type == "string"' release-please-manifest.json >/dev/null
+
+release-binaries: release-check ## Build tagged Linux binaries, SPDX SBOMs and checksums without publishing.
+release-snapshot: release-check ## Rehearse the same build without a release tag.
+
+release-binaries release-snapshot:
+	@GOBIN="$(CURDIR)/.cache/tools" go install $(SYFT)
+	@GORELEASER_CURRENT_TAG="v$$(jq -er '.["."]' release-please-manifest.json)" \
+		PATH="$(CURDIR)/.cache/tools:$$PATH" go run $(GORELEASER) release \
+		$(if $(filter release-snapshot,$@),--snapshot) --clean --skip=archive,publish
+	@jq -es 'length == $(words $(RELEASE_BINARIES)) and all(.[]; .spdxVersion and (.packages | length > 0))' \
+		$(RELEASE_DIR)/*.sbom.json >/dev/null
+	@$(MAKE) release-checksums VERSION="$$(jq -er .version $(RELEASE_DIR)/metadata.json)"
+	@cd $(RELEASE_DIR) && $(SHA256) -c *.sha256
+
+release-checksums: $(addsuffix .sha256,$(RELEASE_ARTIFACTS)) ## Write SHA-256 files for VERSION.
+
+release-image-check: release-snapshot ## Package and run the snapshot binaries without pushing.
+	@$(MAKE) image-check IMAGE_BUILD="--target release --build-context binaries=$(RELEASE_DIR)" \
+		VERSION="$$(jq -er .version $(RELEASE_DIR)/metadata.json)" COMMIT="$$(git rev-parse HEAD)" \
+		BUILD_DATE="$$(TZ=UTC git show -s --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)"
 
 verify: fmt-check module-check lint test build ## Check sources, dependencies, tests and builds.
 

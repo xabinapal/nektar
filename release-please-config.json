@@ -1,0 +1,45 @@
+{
+  "label": "autorelease: pending,release: application",
+  "initial-version": "0.1.0",
+  "bump-minor-pre-major": true,
+  "packages": {
+    ".": {
+      "release-type": "go",
+      "component": "nektar",
+      "include-component-in-tag": false,
+      "exclude-paths": [
+        "charts",
+        "simulator",
+        "dev",
+        "tests",
+        ".github"
+      ]
+    }
+  },
+  "changelog-sections": [
+    {
+      "type": "feat",
+      "section": "Features"
+    },
+    {
+      "type": "fix",
+      "section": "Bug Fixes"
+    },
+    {
+      "type": "perf",
+      "section": "Performance"
+    },
+    {
+      "type": "refactor",
+      "section": "Refactoring"
+    },
+    {
+      "type": "build",
+      "section": "Build"
+    },
+    {
+      "type": "revert",
+      "section": "Reverts"
+    }
+  ]
+}

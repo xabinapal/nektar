@@ -1,0 +1,2 @@
+Nektar chart {{ .Chart.Version }} targets application {{ .Chart.AppVersion }}.
+This development chart installs no Kubernetes resources.

@@ -1,0 +1,49 @@
+version: 2
+
+project_name: nektar
+dist: dist/app
+
+git:
+  ignore_tags: ["chart-v*"]
+
+builds:
+  - &controller
+    id: controller
+    main: ./cmd/controller
+    binary: "nektar-controller_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    no_unique_dist_dir: true
+    env:
+      - CGO_ENABLED=0
+    goos: [linux]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+      - -buildvcs=false
+      - -mod=readonly
+    ldflags:
+      - -s -w
+      - -X github.com/dvzrio/nektar/internal/buildinfo.version={{ .Version }}
+      - -X github.com/dvzrio/nektar/internal/buildinfo.commit={{ .Commit }}
+      - -X github.com/dvzrio/nektar/internal/buildinfo.buildDate={{ .CommitDate }}
+  - <<: *controller
+    id: agent
+    main: ./cmd/agent
+    binary: "nektar-agent_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+metadata:
+  mod_timestamp: '{{ .CommitTimestamp }}'
+
+# Make writes one checksum per versioned binary and SBOM.
+checksum:
+  disable: true
+
+sboms:
+  - artifacts: binary
+    documents:
+      - "${artifact}.sbom.json"
+
+changelog:
+  disable: true
+
+release:
+  disable: true

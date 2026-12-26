@@ -1,0 +1,334 @@
+name: release
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  push:
+    tags: ['v*.*.*', 'chart-v*.*.*']
+
+permissions: {}
+
+env:
+  GOWORK: "off"
+
+concurrency:
+  group: release-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  create-release:
+    name: create release from merged metadata
+    if: >-
+      github.event.action == 'closed' && github.event.pull_request.merged
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.pull_request.head.ref == 'release-please--branches--main--components--nektar'
+          || github.event.pull_request.head.ref == 'release-please--branches--main--components--chart')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: read
+    env:
+      PREFIX: ${{ github.event.pull_request.head.ref == 'release-please--branches--main--components--chart' && 'charts/' || '' }}
+    steps:
+      - &checkout
+        name: check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - &verify-source
+        name: require successful main ci for release source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main
+          # CI runs on the push tip. Search back only while the release inputs are unchanged.
+          while read -r candidate parent _; do
+            runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+              --branch main --event push --commit "$candidate" --status success \
+              --limit 1 --json databaseId --jq 'length')"
+            if [ "$runs" -eq 1 ]; then
+              exit 0
+            fi
+            test -n "$parent" || break
+            git diff --quiet "$parent" "$candidate" -- . ':(exclude)simulator' \
+              ':(exclude)CHANGELOG.md' ':(exclude)release-please-manifest.json' \
+              ':(exclude)charts/nektar/CHANGELOG.md' ':(exclude)charts/release-please-manifest.json' || break
+          done < <(git rev-list --first-parent --parents HEAD)
+          # A merged input change (including appVersion) starts push CI concurrently.
+          for attempt in {1..70}; do
+            result="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+              --branch main --event push --commit "$(git rev-parse HEAD)" --limit 1 \
+              --json status,conclusion --jq '.[0] | if .status == "completed" then .conclusion else .status // "missing" end')"
+            case "$result" in
+              success) exit 0 ;;
+              missing|queued|pending|requested|waiting|in_progress) sleep 30 ;;
+              *) break ;;
+            esac
+          done
+          echo "Release source has no successful main CI run" >&2
+          exit 1
+      - name: generate github app token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - name: create release and tag
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          target-branch: main
+          config-file: ${{ env.PREFIX }}release-please-config.json
+          manifest-file: ${{ env.PREFIX }}release-please-manifest.json
+          skip-github-pull-request: true
+
+  publish-application:
+    name: publish controller and agent
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref_name, 'v')
+      && github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: &publish-permissions
+      actions: read
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - *checkout
+      - &verify-version
+        name: match release tag to component and manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF_NAME" in
+            v*) expected="v$(jq -er '.["."]' release-please-manifest.json)" ;;
+            chart-v*) expected="chart-v$(jq -er '.["charts/nektar"]' charts/release-please-manifest.json)" ;;
+            *) exit 1 ;;
+          esac
+          test "$GITHUB_REF_NAME" = "$expected"
+          version="${expected#*v}"
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - *verify-source
+      - name: set up go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: set up docker buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.0
+          driver-opts: image=moby/buildkit:v0.35.0@sha256:aa632b921ef07411d2cb77292cd34213d4f7b384001d6fceef1e1f25bf9752bb
+      - name: build and check versioned binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          make bootstrap release-binaries
+          date="$(TZ=UTC git show -s --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)"
+          for name in nektar-controller nektar-agent; do
+            binary="dist/app/${name}_${VERSION}_linux_amd64"
+            test "$("$binary" --version)" = "$name $VERSION commit=$GITHUB_SHA build_date=$date"
+          done
+          echo "BUILD_DATE=$date" >> "$GITHUB_ENV"
+      - &verify-tag
+        name: confirm the live tag and release still match the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME")"
+          test "$(git rev-parse --verify "$tag^{commit}")" = "$GITHUB_SHA"
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)"
+          test "$current" = "$tag"
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null
+      - &login
+        name: log in to github container registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - &published
+        name: check existing release manifests before writing any version
+        shell: bash
+        run: |
+          set -euo pipefail
+          inspect() {
+            if docker buildx imagetools inspect --raw "$1" >"$2" 2>"$RUNNER_TEMP/inspect.err"; then
+              jq -e '.schemaVersion == 2' "$2" >/dev/null
+            else
+              cat "$RUNNER_TEMP/inspect.err" >&2
+              grep -Eiq 'manifest unknown|: not found$|MANIFEST_UNKNOWN' "$RUNNER_TEMP/inspect.err"
+              rm -f "$2"
+            fi
+          }
+          if [[ "$GITHUB_REF_NAME" == chart-* ]]; then
+            inspect "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts/nektar:$VERSION" "$RUNNER_TEMP/chart"
+          else
+            for command in controller agent; do
+              image="ghcr.io/${GITHUB_REPOSITORY,,}-$command"
+              for tag in "$VERSION" "$GITHUB_REF_NAME"; do
+                manifest="$RUNNER_TEMP/$command-$tag"
+                inspect "$image:$tag" "$manifest"
+                if test -f "$manifest"; then
+                  # Reuse only a digest already promoted from this commit by this run.
+                  test "$GITHUB_RUN_ATTEMPT" -gt 1
+                  docker buildx imagetools inspect --raw "$image:sha-$GITHUB_SHA" >"$RUNNER_TEMP/$command.stage"
+                  cmp "$manifest" "$RUNNER_TEMP/$command.stage"
+                fi
+              done
+            done
+          fi
+      - name: stage multi-architecture images from the release binaries
+        id: images
+        shell: bash
+        run: |
+          set -euo pipefail
+          for command in controller agent; do
+            image="ghcr.io/${GITHUB_REPOSITORY,,}-$command"
+            if test -f "$RUNNER_TEMP/$command.stage"; then
+              digest="sha256:$(sha256sum "$RUNNER_TEMP/$command.stage" | cut -d' ' -f1)"
+            else
+              metadata="$RUNNER_TEMP/$command.json"
+              docker buildx build \
+                --target release --build-context binaries=dist/app \
+                --platform linux/amd64,linux/arm64 --provenance=true \
+                --attest type=sbom,generator=docker/buildkit-syft-scanner@sha256:873a7458c3c8ac8e32c7b796c10e1600b07b963d2aa000a72a2d97aaaa2d6315 \
+                --build-arg COMMAND="$command" --build-arg VERSION="$VERSION" \
+                --build-arg COMMIT="$GITHUB_SHA" --build-arg BUILD_DATE="$BUILD_DATE" \
+                --tag "$image:sha-$GITHUB_SHA" --metadata-file "$metadata" --push .
+              digest="$(jq -er '."containerimage.digest"' "$metadata")"
+            fi
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "$command=$image" >> "$GITHUB_OUTPUT"
+            echo "${command}_digest=$digest" >> "$GITHUB_OUTPUT"
+          done
+      - name: attest controller image
+        uses: &attest actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.images.outputs.controller }}
+          subject-digest: ${{ steps.images.outputs.controller_digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: attest agent image
+        uses: *attest
+        with:
+          subject-name: ${{ steps.images.outputs.agent }}
+          subject-digest: ${{ steps.images.outputs.agent_digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: attest binaries, sboms and checksums
+        id: files
+        uses: *attest
+        with:
+          subject-path: dist/app/nektar-*
+      - *verify-tag
+      - name: promote both image digests to the application version
+        env:
+          CONTROLLER: ${{ steps.images.outputs.controller }}@${{ steps.images.outputs.controller_digest }}
+          AGENT: ${{ steps.images.outputs.agent }}@${{ steps.images.outputs.agent_digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for source in "$CONTROLLER" "$AGENT"; do
+            image="${source%@*}"
+            command="${image##*-}"
+            for tag in "$VERSION" "$GITHUB_REF_NAME"; do
+              if ! test -f "$RUNNER_TEMP/$command-$tag"; then
+                docker buildx imagetools create --tag "$image:$tag" "$source"
+              fi
+            done
+          done
+      - *verify-tag
+      - &upload
+        name: attach missing release assets and refuse conflicting content
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.files.outputs.bundle-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=dist/app
+          if [[ "$GITHUB_REF_NAME" == chart-* ]]; then dir=dist/charts; fi
+          cp "$BUNDLE" "$dir/provenance.jsonl"
+          assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq '.assets')"
+          for file in "$dir"/nektar-* "$dir/provenance.jsonl"; do
+            name="${file##*/}"
+            if jq -e --arg name "$name" 'any(.[]; .name==$name)' <<<"$assets" >/dev/null; then
+              # Provenance is signed anew on every attempt. Keep the original bundle.
+              if [[ "$name" != provenance.jsonl ]]; then
+                digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+                jq -e --arg name "$name" --arg digest "$digest" 'any(.[]; .name==$name and .digest==$digest)' <<<"$assets" >/dev/null
+              fi
+            else
+              gh release upload "$GITHUB_REF_NAME" "$file"
+            fi
+          done
+
+  publish-chart:
+    name: publish helm chart
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref_name, 'chart-v')
+      && github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: *publish-permissions
+    steps:
+      - *checkout
+      - *verify-version
+      - *verify-source
+      - name: set up helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v4.1.4
+        with:
+          version: v4.1.4
+      - name: package and checksum the chart
+        run: |
+          make chart
+          make "dist/charts/nektar-$VERSION.tgz.sha256"
+      - *verify-tag
+      - name: attest chart package and checksum
+        id: files
+        uses: *attest
+        with:
+          subject-path: dist/charts/nektar-${{ env.VERSION }}.tgz*
+      - *login
+      - *published
+      - name: publish chart to github container registry
+        id: chart
+        shell: bash
+        run: |
+          set -euo pipefail
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          if test -f "$RUNNER_TEMP/chart"; then
+            package="sha256:$(sha256sum "dist/charts/nektar-$VERSION.tgz" | cut -d' ' -f1)"
+            jq -e --arg package "$package" '.layers[0].digest==$package' "$RUNNER_TEMP/chart" >/dev/null
+            digest="sha256:$(sha256sum "$RUNNER_TEMP/chart" | cut -d' ' -f1)"
+          else
+            helm push "dist/charts/nektar-$VERSION.tgz" "oci://$registry" \
+              --registry-config "$HOME/.docker/config.json" 2>&1 | tee "$RUNNER_TEMP/helm.log"
+            digest="$(awk '/^Digest: / {print $2}' "$RUNNER_TEMP/helm.log")"
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "name=$registry/nektar" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: attest chart manifest
+        uses: *attest
+        with:
+          subject-name: ${{ steps.chart.outputs.name }}
+          subject-digest: ${{ steps.chart.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - *verify-tag
+      - *upload

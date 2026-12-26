@@ -30,5 +30,9 @@ LABEL org.opencontainers.image.title="nektar-${COMMAND}" \
 USER 65532:65532
 ENTRYPOINT ["/nektar"]
 
+FROM runtime AS release
+ARG TARGETARCH
+COPY --from=binaries /nektar-${COMMAND}_${VERSION}_linux_${TARGETARCH} /nektar
+
 FROM runtime AS source
 COPY --from=builder /src/bin/nektar-${COMMAND} /nektar
