@@ -42,3 +42,9 @@ gateway() {
 
 gateway nektar-control-plane gre1 169.254.100.1 169.254.100.2 169.254.100.3
 gateway nektar-worker gre2 169.254.100.9 169.254.100.10 169.254.100.11
+
+docker cp dev/bird.conf nektar-router:/etc/bird.conf
+docker exec nektar-router sh -ec '
+    bird -p
+    if [ -S /run/bird.ctl ]; then birdc configure; else bird; fi
+'

@@ -28,6 +28,19 @@ check_tunnels() {
     done
 }
 
+wait_for() {
+    attempts=0
+    until "$@"; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 60 ] || { echo "Timed out waiting for $*" >&2; exit 1; }
+        sleep 1
+    done
+}
+
+sessions() {
+    [ "$(router birdc show protocols | grep -c Established)" -eq "$1" ]
+}
+
 # Never adopt or tear down another checkout's cluster.
 network=$(docker network ls --filter 'name=^nektar$' --format '{{.Name}}')
 if [ -n "$network" ]; then
@@ -61,9 +74,11 @@ case "$1" in
             docker network create --subnet 203.0.113.0/24 --label "nektar.checkout=$PWD" nektar-clients
         fi
         sh dev/peer.sh
+        kubectl apply -f dev/cilium/bgp.yaml
         kubectl apply -f dev/scenarios/echo.yaml
         kubectl wait --for=condition=Ready pod/echo --timeout=2m
         kubectl wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}'="$vip" service/echo --timeout=1m
+        wait_for sessions 4
         ;;
     status)
         [ -s "$KUBECONFIG" ] || { echo "Run make dev-up first" >&2; exit 1; }
@@ -71,6 +86,8 @@ case "$1" in
         kubectl -n kube-system get pods -o wide
         kubectl get pod/echo service/echo -o wide
         router ip -br addr
+        router birdc show protocols
+        router birdc show route all
         router ip route
         ;;
     test)
