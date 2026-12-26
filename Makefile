@@ -2,6 +2,11 @@
 
 export GOWORK := off
 
+GO_PACKAGES := ./...
+GO_SOURCE_DIRS := cmd internal tests
+GOLANGCI_LINT := github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+OSV_SCANNER := github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
+
 COMMANDS := controller agent
 BINARIES := $(addprefix bin/nektar-,$(COMMANDS))
 
@@ -15,10 +20,41 @@ BUILD_LDFLAGS := -X $(BUILDINFO_PACKAGE).version=$(VERSION) \
 	-X $(BUILDINFO_PACKAGE).buildDate=$(BUILD_DATE)
 SHA256 := $(shell command -v sha256sum 2>/dev/null || printf 'shasum -a 256')
 
-.PHONY: help build build-controller build-agent clean
+.PHONY: help bootstrap fmt fmt-check lint security module-check
+.PHONY: test test-unit test-integration build build-controller build-agent verify ci clean
 
 help: ## Show the canonical repository commands.
 	@awk 'BEGIN {FS = ":.*## "; print "Nektar development commands:"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-22s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+bootstrap: ## Check Go and download the locked module dependencies.
+	@expected="go$$(awk '/^go / {print $$2}' go.mod)"; actual="$$(go env GOVERSION)"; \
+	test "$$actual" = "$$expected" || { echo "$$expected is required (found $$actual)" >&2; exit 1; }
+	@go mod download
+
+fmt: ## Format Go sources with goimports.
+	@go tool goimports -w $(GO_SOURCE_DIRS)
+
+fmt-check: ## Check formatting without modifying files.
+	@unformatted="$$(go tool goimports -l $(GO_SOURCE_DIRS))" || exit $$?; \
+	test -z "$$unformatted" || { printf 'Run make fmt for:\n%s\n' "$$unformatted" >&2; exit 1; }
+
+lint: ## Run the configured Go linters.
+	@go run $(GOLANGCI_LINT) config verify
+	@go run $(GOLANGCI_LINT) run $(GO_PACKAGES)
+
+security: ## Scan Go and module dependencies against OSV.
+	@go run $(OSV_SCANNER) scan source --config osv-scanner.toml --no-call-analysis=go --lockfile go.mod
+
+module-check: ## Check module consistency and downloaded dependencies.
+	@go mod tidy -diff
+	@go mod verify
+
+test: test-unit test-integration ## Run infrastructure-free tests.
+test-unit: ## Run package tests with the race detector.
+	@go test -race ./cmd/... ./internal/...
+
+test-integration: ## Check transitive Linux dependencies on both target architectures.
+	@go test -race -count=1 ./tests/integration/...
 
 build: $(addprefix build-,$(COMMANDS)) ## Build Controller and Agent binaries with checksums.
 
@@ -34,6 +70,10 @@ $(BINARIES): bin/nektar-%:
 
 %.sha256: %
 	@cd "$(@D)" && checksum="$$($(SHA256) -- "$(<F)")" && printf '%s\n' "$$checksum" > "$(@F)"
+
+verify: fmt-check module-check lint test build ## Check sources, dependencies, tests and builds.
+
+ci: verify security ## Run verification and the online dependency scan.
 
 clean: ## Remove local binaries and checksums.
 	@rm -f $(BINARIES) $(addsuffix .sha256,$(BINARIES))

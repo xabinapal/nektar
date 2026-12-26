@@ -1,0 +1,68 @@
+package integration_test
+
+import (
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const module = "github.com/dvzrio/nektar/"
+
+func TestImportBoundaries(t *testing.T) {
+	production := []string{"simulator", "github.com/osrg/gobgp"}
+	aws := []string{"github.com/aws/aws-sdk-go", "github.com/aws/aws-sdk-go-v2"}
+	controller := []string{"internal/controller", "internal/allocator", "internal/awsclient"}
+	host := []string{"internal/agent", "github.com/vishvananda/netlink"}
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run(arch, func(t *testing.T) {
+			deps := linuxDependencies(t, arch)
+			check := func(pkg string, forbidden []string) {
+				t.Helper()
+				imports, ok := deps[pkg]
+				if !ok {
+					t.Errorf("missing package %s", pkg)
+				}
+				for _, dep := range imports {
+					for _, root := range forbidden {
+						if within(dep, root) {
+							t.Errorf("%s depends on %s", pkg, dep)
+						}
+					}
+				}
+			}
+
+			check("cmd/controller", slices.Concat(production, host))
+			check("cmd/agent", slices.Concat(production, aws, controller))
+		})
+	}
+}
+
+func within(path, root string) bool {
+	return path == root || strings.HasPrefix(path, root+"/")
+}
+
+// Use the same build constraints as the images. Go's Deps includes indirect
+// imports, so sharing a package cannot hide a forbidden dependency.
+func linuxDependencies(t *testing.T, arch string) map[string][]string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-f",
+		`{{if not .DepOnly}}{{.ImportPath}} {{join .Deps " "}}{{end}}`, "./...")
+	cmd.Dir = "../.."
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
+	cmd.Stderr = os.Stderr
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := make(map[string][]string)
+	for line := range strings.Lines(string(output)) {
+		fields := strings.Fields(line)
+		for i, path := range fields {
+			fields[i] = strings.TrimPrefix(path, module)
+		}
+		deps[fields[0]] = fields[1:]
+	}
+	return deps
+}
