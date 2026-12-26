@@ -6,6 +6,7 @@ GO_PACKAGES := ./...
 GO_SOURCE_DIRS := cmd internal tests
 GOLANGCI_LINT := github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 OSV_SCANNER := github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
+ACTIONLINT := github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
 COMMANDS := controller agent
 BINARIES := $(addprefix bin/nektar-,$(COMMANDS))
@@ -40,9 +41,10 @@ fmt-check: ## Check formatting without modifying files.
 	@unformatted="$$(go tool goimports -l $(GO_SOURCE_DIRS))" || exit $$?; \
 	test -z "$$unformatted" || { printf 'Run make fmt for:\n%s\n' "$$unformatted" >&2; exit 1; }
 
-lint: ## Run the configured Go linters.
+lint: ## Run Go linters and workflow validation.
 	@go run $(GOLANGCI_LINT) config verify
 	@go run $(GOLANGCI_LINT) run $(GO_PACKAGES)
+	@go run $(ACTIONLINT)
 
 security: ## Scan Go and module dependencies against OSV.
 	@go run $(OSV_SCANNER) scan source --config osv-scanner.toml --no-call-analysis=go --lockfile go.mod
