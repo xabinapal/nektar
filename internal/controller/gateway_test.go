@@ -1,7 +1,13 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/dvzrio/nektar/internal/awsclient"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,7 +22,7 @@ func TestCurrentObservation(t *testing.T) {
 		NodeUID: "current", ObservedGeneration: 3, AssignmentGeneration: 4,
 		Conditions: []metav1.Condition{{Type: "HostObserved", Status: metav1.ConditionTrue, ObservedGeneration: 3}},
 	}
-	if !observed(&tunnel) {
+	if !current(&tunnel, "HostObserved") {
 		t.Fatal("missing current observation")
 	}
 	for _, change := range []func(*api.TunnelStatus){
@@ -28,8 +34,45 @@ func TestCurrentObservation(t *testing.T) {
 	} {
 		stale := tunnel.DeepCopy()
 		change(&stale.Status)
-		if observed(stale) {
+		if current(stale, "HostObserved") {
 			t.Fatalf("counted stale status %+v", stale.Status)
 		}
+	}
+	if current(&tunnel, "HostStateRemoved") {
+		t.Fatal("observation is not a removal acknowledgement")
+	}
+	tunnel.Status.Conditions[0].Type = "HostStateRemoved"
+	if !current(&tunnel, "HostStateRemoved") {
+		t.Fatal("missing removal acknowledgement")
+	}
+	tunnel.Spec.AssignmentGeneration++
+	if current(&tunnel, "HostStateRemoved") {
+		t.Fatal("accepted removal of a previous assignment")
+	}
+}
+
+type failedCheckpoint struct{ client.Client }
+type failedStatus struct{ client.SubResourceWriter }
+
+func (failedCheckpoint) Status() client.SubResourceWriter { return failedStatus{} }
+func (failedStatus) Update(context.Context, client.Object, ...client.SubResourceUpdateOption) error {
+	return context.DeadlineExceeded
+}
+
+func TestAttachmentCheckpoints(t *testing.T) {
+	r := reconciler{Client: failedCheckpoint{}}
+	g := &api.NektarGateway{}
+	ctx := t.Context()
+	if err := r.addAttachment(ctx, g); !errors.Is(err, context.DeadlineExceeded) || len(g.Status.Attachments) != 0 {
+		t.Fatalf("failed checkpoint leaked an unsent create: %+v, %v", g.Status, err)
+	}
+	g.Status.Attachments = []api.AttachmentStatus{{Token: "token", ID: "created"}}
+	inv := &awsclient.Inventory{}
+	if err := r.removeAttachment(ctx, g, inv, nil, 0); !errors.Is(err, errUncertain) || len(g.Status.Attachments) != 1 {
+		t.Fatal("forgot an initially invisible create")
+	}
+	found := map[string]*types.TransitGatewayConnect{"token": {State: "available"}}
+	if err := r.removeAttachment(ctx, g, inv, found, 0); !errors.Is(err, errPending) || !g.Status.Attachments[0].Retiring {
+		t.Fatal("did not checkpoint retirement before deletion")
 	}
 }

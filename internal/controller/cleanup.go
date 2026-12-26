@@ -1,0 +1,143 @@
+package controller
+
+import (
+	"context"
+	"slices"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	api "github.com/dvzrio/nektar/api/v1alpha1"
+	"github.com/dvzrio/nektar/internal/awsclient"
+)
+
+func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv *awsclient.Inventory, l *api.NektarAddressLease) error {
+	p, err := r.cloud.Peer(inv, g, l)
+	if err != nil {
+		return err
+	}
+	if p != nil && l.Status.Creating {
+		l.Status = api.AddressLeaseStatus{ConnectPeerID: aws.ToString(p.TransitGatewayConnectPeerId), TransitGatewayOuterAddress: aws.ToString(p.ConnectPeerConfiguration.TransitGatewayAddress)}
+		if err := r.Status().Update(ctx, l); err != nil {
+			return err
+		}
+		return errPending
+	}
+	if l.Status.Creating {
+		return errUncertain
+	}
+	if g.DeletionTimestamp == nil && !l.Status.Draining {
+		l.Status.Draining = true
+		if err := r.Status().Update(ctx, l); err != nil {
+			return err
+		}
+		return errPending
+	}
+	if err := r.removeHost(ctx, l); err != nil {
+		return err
+	}
+	switch {
+	case p == nil && l.Status.ConnectPeerID != "":
+		gone, err := r.cloud.PeerGone(ctx, l.Status.ConnectPeerID)
+		if err != nil {
+			return err
+		}
+		if !gone {
+			return errPending
+		}
+	case p != nil && p.State != "deleted":
+		if p.State == "pending" || p.State == "deleting" {
+			return errPending
+		}
+		if p.State != "available" || l.Status.ConnectPeerID == "" {
+			return awsclient.ErrConflict
+		}
+		if err := r.cloud.DeletePeer(ctx, l.Status.ConnectPeerID); err != nil {
+			return err
+		}
+		return errPending
+	}
+	if l.DeletionTimestamp == nil {
+		err = r.Delete(ctx, l, client.Preconditions{UID: &l.UID})
+	} else if controllerutil.RemoveFinalizer(l, finalizer) {
+		err = r.Update(ctx, l)
+	}
+	if client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	return errPending
+}
+
+func (r *reconciler) removeAttachment(ctx context.Context, g *api.NektarGateway, inv *awsclient.Inventory, found map[string]*types.TransitGatewayConnect, index int) error {
+	ref := g.Status.Attachments[index]
+	id, a := ref.ID, found[ref.Token]
+	if a == nil {
+		// A new ID may not be visible yet. Only trust NotFound after an
+		// observed attachment was durably marked for retirement.
+		if !ref.Retiring {
+			return errUncertain
+		}
+		gone, err := r.cloud.AttachmentGone(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !gone {
+			return errPending
+		}
+	}
+	if a == nil || a.State == "deleted" {
+		g.Status.Attachments = slices.Delete(g.Status.Attachments, index, index+1)
+		return errPending
+	}
+	if a.State == "deleting" || a.State == "pending" {
+		return errPending
+	}
+	if a.State != "available" || inv.Count(id) != 0 {
+		return awsclient.ErrConflict
+	}
+	if !ref.Retiring {
+		g.Status.Attachments[index].Retiring = true
+		return errPending
+	}
+	if err := r.cloud.DeleteAttachment(ctx, id); err != nil {
+		return err
+	}
+	return errPending
+}
+
+// A namespaced Gateway cannot own cluster-scoped objects via ownerReferences.
+// Retain the assignment until its exact host generation acknowledges removal.
+func (r *reconciler) removeHost(ctx context.Context, l *api.NektarAddressLease) error {
+	var t api.NektarTunnel
+	err := r.reader.Get(ctx, client.ObjectKey{Name: tunnelName(l)}, &t)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if t.Spec.GatewayRef != l.Spec.GatewayRef || t.Spec.NodeRef != l.Spec.NodeRef ||
+		t.Spec.AssignmentGeneration != l.Spec.AssignmentGeneration || t.Spec.GRE.InsideCIDR != l.Spec.InsideCIDR ||
+		t.Spec.AWS.ConnectPeerID != l.Status.ConnectPeerID || t.Spec.AWS.ConnectAttachmentID != l.Spec.ConnectAttachmentID ||
+		t.Spec.AWS.ApplianceOuterAddress != l.Spec.ApplianceOuterAddress || t.Spec.AWS.TransitGatewayOuterAddress != l.Status.TransitGatewayOuterAddress {
+		return awsclient.ErrConflict
+	}
+	switch {
+	case t.Spec.DesiredState != "Absent":
+		t.Spec.DesiredState = "Absent"
+		err = r.Update(ctx, &t)
+	case !current(&t, "HostStateRemoved"):
+		return errPending
+	case t.DeletionTimestamp == nil:
+		err = r.Delete(ctx, &t, client.Preconditions{UID: &t.UID})
+	case controllerutil.RemoveFinalizer(&t, finalizer):
+		err = r.Update(ctx, &t)
+	}
+	if client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	return errPending
+}

@@ -43,6 +43,8 @@ type AddressLeaseSpec struct {
 }
 
 type AddressLeaseStatus struct {
+	// Once retirement starts it must finish, even if placement changes again.
+	Draining                   bool   `json:"draining,omitempty"`
 	Creating                   bool   `json:"creating,omitempty"`
 	ConnectPeerID              string `json:"connectPeerID,omitempty"`
 	TransitGatewayOuterAddress string `json:"transitGatewayOuterAddress,omitempty"`

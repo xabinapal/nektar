@@ -1,33 +1,48 @@
-// Package controller reconciles gateway assignments from existing peers.
+// Package controller reconciles Transit Gateway Connect resources and assignments.
 package controller
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 	"reflect"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
+	"github.com/dvzrio/nektar/internal/allocator"
 	"github.com/dvzrio/nektar/internal/awsclient"
 )
 
 const finalizer = "nektar.dvzr.io/assignments"
 
+var (
+	errRoutes    = errors.New("invalid return networks")
+	errPending   = errors.New("waiting for current Connect resources")
+	errUncertain = errors.New("waiting for confirmation of a previous create")
+	errCapacity  = errors.New("insufficient Connect peer capacity")
+	errPlacement = errors.New("cannot match the requested gateway nodes")
+)
+
 type reconciler struct {
 	client.Client
 	reader     client.Reader
-	connect    awsclient.Connect
-	clusterUID string
+	cloud      *awsclient.Client
+	agentNodes client.MatchingLabels
 }
 
 func Setup(ctx context.Context, mgr ctrl.Manager) error {
@@ -39,8 +54,15 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	r := &reconciler{mgr.GetClient(), mgr.GetAPIReader(), ec2.NewFromConfig(cfg), string(system.UID)}
-	return ctrl.NewControllerManagedBy(mgr).For(&api.NektarGateway{}).
+	r := &reconciler{Client: mgr.GetClient(), reader: mgr.GetAPIReader(), cloud: awsclient.New(cfg, string(system.UID))}
+	if err := json.Unmarshal([]byte(os.Getenv("AGENT_NODE_SELECTOR")), &r.agentNodes); err != nil || len(r.agentNodes) == 0 {
+		return fmt.Errorf("AGENT_NODE_SELECTOR requires explicit Agent node labels")
+	}
+	// Status checkpoints must not turn a rejected request into a hot loop.
+	changes := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() || e.ObjectNew.GetDeletionTimestamp() != nil && e.ObjectOld.GetDeletionTimestamp() == nil
+	}}
+	return ctrl.NewControllerManagedBy(mgr).For(&api.NektarGateway{}, builder.WithPredicates(changes)).
 		Watches(&api.NektarTunnel{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 			ref := obj.(*api.NektarTunnel).Spec.GatewayRef
 			return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}}}
@@ -49,115 +71,73 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 
 func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var g api.NektarGateway
-	if err := r.Get(ctx, req.NamespacedName, &g); err != nil {
+	if err := r.reader.Get(ctx, req.NamespacedName, &g); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !g.DeletionTimestamp.IsZero() {
-		return r.finalize(ctx, &g)
+	deleting := !g.DeletionTimestamp.IsZero()
+	if !deleting && controllerutil.AddFinalizer(&g, finalizer) {
+		return ctrl.Result{RequeueAfter: time.Second}, r.Update(ctx, &g)
 	}
-	if controllerutil.AddFinalizer(&g, finalizer) {
+	if !controllerutil.ContainsFinalizer(&g, finalizer) {
+		return ctrl.Result{}, nil
+	}
+	before := *g.Status.DeepCopy()
+	g.Status.ObservedGeneration = g.Generation
+	g.Status.Assigned, g.Status.Observed = 0, 0
+	err := r.sync(ctx, &g)
+	if deleting && err == nil {
+		controllerutil.RemoveFinalizer(&g, finalizer)
 		return ctrl.Result{}, r.Update(ctx, &g)
 	}
-	status := *g.Status.DeepCopy()
-	status.ObservedGeneration = g.Generation
-	status.Assigned, status.Observed = 0, 0
-	set := func(kind string, value metav1.ConditionStatus, reason, message string) {
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: kind, Status: value, Reason: reason, Message: message, ObservedGeneration: g.Generation})
-	}
-	selector, err := metav1.LabelSelectorAsSelector(&g.Spec.Placement.NodeSelector)
+	delay := 15 * time.Second
+	condition := metav1.Condition{Type: "AssignmentsResolved", ObservedGeneration: g.Generation, Status: metav1.ConditionFalse}
 	switch {
-	case err != nil || selector.Empty():
-		set("AssignmentsResolved", metav1.ConditionFalse, "InvalidSelector", "An explicit gateway node selector is required")
+	case err == nil:
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, "PeersMatched", "All requested peers are assigned"
+	case errors.Is(err, errPending):
+		delay = time.Second
+		condition.Reason, condition.Message = "Progressing", errPending.Error()
+	case errors.Is(err, errUncertain):
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "CreateUnconfirmed", errUncertain.Error()
+	case errors.Is(err, awsclient.ErrConflict):
+		condition.Reason, condition.Message = "OwnershipConflict", awsclient.ErrConflict.Error()
+	case errors.Is(err, allocator.ErrExhausted), errors.Is(err, errCapacity):
+		condition.Reason, condition.Message = "CapacityBlocked", err.Error()
+	case errors.Is(err, awsclient.ErrRouteTables):
+		condition.Reason, condition.Message = "InvalidRouteTables", err.Error()
+	case errors.Is(err, errRoutes):
+		condition.Reason, condition.Message = "InvalidReturnNetworks", err.Error()
+	case errors.Is(err, errPlacement):
+		condition.Reason, condition.Message = "PlacementBlocked", errPlacement.Error()
 	default:
-		var nodes corev1.NodeList
-		if err := r.reader.List(ctx, &nodes, client.MatchingLabelsSelector{Selector: selector}); err != nil {
-			return ctrl.Result{}, err
-		}
-		specs, err := awsclient.Resolve(ctx, r.connect, r.clusterUID, &g, nodes.Items)
-		if err != nil {
-			ctrl.LoggerFrom(ctx).Info("Cannot resolve Connect inventory", "error", err.Error())
-			set("AssignmentsResolved", metav1.ConditionUnknown, "InventoryUnavailable", "Cannot confirm a complete set of matching Connect peers")
-			break
-		}
-		for _, spec := range specs {
-			name := tunnelName(spec)
-			var tunnel api.NektarTunnel
-			err := r.Get(ctx, client.ObjectKey{Name: name}, &tunnel)
-			if client.IgnoreNotFound(err) != nil {
-				return ctrl.Result{}, err
-			}
-			if err != nil {
-				tunnel.Name = name
-				tunnel.Spec = spec
-				if err := r.Create(ctx, &tunnel); err != nil {
-					return ctrl.Result{}, err
-				}
-			}
-			if !reflect.DeepEqual(tunnel.Spec, spec) || !tunnel.DeletionTimestamp.IsZero() {
-				set("AssignmentsResolved", metav1.ConditionFalse, "AssignmentConflict", "Existing assignment does not match the peer and owner")
-				break
-			}
-			status.Assigned++
-			if observed(&tunnel) {
-				status.Observed++
-			}
-		}
-		if status.Assigned == g.Spec.Placement.Replicas {
-			set("AssignmentsResolved", metav1.ConditionTrue, "PeersMatched", "All requested peers are assigned")
-		}
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "InventoryUnavailable", "Cannot reconcile Connect resources"
+		ctrl.LoggerFrom(ctx).Error(err, "Reconciliation blocked")
 	}
-	if status.Observed == g.Spec.Placement.Replicas {
-		set("HostsObserved", metav1.ConditionTrue, "TunnelsObserved", "Agents observed matching GRE links")
-	} else {
-		set("HostsObserved", metav1.ConditionFalse, "Pending", "Waiting for current tunnel observations")
+	meta.SetStatusCondition(&g.Status.Conditions, condition)
+	hosts := metav1.Condition{Type: "HostsObserved", ObservedGeneration: g.Generation, Status: metav1.ConditionFalse, Reason: "Pending", Message: "Waiting for current tunnel observations"}
+	if err == nil && g.Status.Desired >= 2 && g.Status.Observed == g.Status.Desired {
+		hosts.Status, hosts.Reason, hosts.Message = metav1.ConditionTrue, "TunnelsObserved", "Agents observed matching GRE links and routes"
 	}
-	if !reflect.DeepEqual(status, g.Status) {
-		g.Status = status
+	meta.SetStatusCondition(&g.Status.Conditions, hosts)
+	if !reflect.DeepEqual(g.Status, before) {
 		if err := r.Status().Update(ctx, &g); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: delay}, nil
 }
 
-func observed(t *api.NektarTunnel) bool {
+func gatewayRef(g *api.NektarGateway) api.GatewayReference {
+	return api.GatewayReference{Namespace: g.Namespace, Name: g.Name, UID: g.UID}
+}
+
+func tunnelName(l *api.NektarAddressLease) string {
+	return fmt.Sprintf("tunnel-%s-%s-%d", l.Spec.GatewayRef.UID, l.Spec.NodeRef.UID, l.Spec.AssignmentGeneration)
+}
+
+func current(t *api.NektarTunnel, kind string) bool {
 	s := t.Status
-	observed := meta.FindStatusCondition(s.Conditions, "HostObserved")
+	observed := meta.FindStatusCondition(s.Conditions, kind)
 	return s.NodeUID == t.Spec.NodeRef.UID && s.AssignmentGeneration == t.Spec.AssignmentGeneration &&
 		s.ObservedGeneration == t.Generation && observed != nil && observed.ObservedGeneration == t.Generation && observed.Status == metav1.ConditionTrue
-}
-
-func tunnelName(spec api.TunnelSpec) string {
-	return "tunnel-" + string(spec.GatewayRef.UID) + "-" + string(spec.NodeRef.UID)
-}
-
-// A namespaced Gateway cannot own cluster-scoped objects via ownerReferences.
-// Check the full identity and use a UID precondition even on retries.
-func (r *reconciler) finalize(ctx context.Context, g *api.NektarGateway) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(g, finalizer) {
-		return ctrl.Result{}, nil
-	}
-	var tunnels api.NektarTunnelList
-	if err := r.reader.List(ctx, &tunnels); err != nil {
-		return ctrl.Result{}, err
-	}
-	owner := api.GatewayReference{Namespace: g.Namespace, Name: g.Name, UID: g.UID}
-	pending := false
-	for i := range tunnels.Items {
-		t := &tunnels.Items[i]
-		if t.Spec.GatewayRef != owner || t.Name != tunnelName(t.Spec) {
-			continue
-		}
-		pending = true
-		if t.DeletionTimestamp.IsZero() {
-			if err := r.Delete(ctx, t, client.Preconditions{UID: &t.UID}); client.IgnoreNotFound(err) != nil {
-				return ctrl.Result{}, err
-			}
-		}
-	}
-	if pending {
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	}
-	controllerutil.RemoveFinalizer(g, finalizer)
-	return ctrl.Result{}, r.Update(ctx, g)
 }

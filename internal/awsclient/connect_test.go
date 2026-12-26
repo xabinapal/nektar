@@ -41,11 +41,11 @@ func TestPeerIdentity(t *testing.T) {
 				BgpConfigurations: []types.TransitGatewayAttachmentBgpConfiguration{neighbor("169.254.100.3"), neighbor("169.254.100.2")},
 			}
 			change(config)
-			s, err := assignment(&g, &node, types.TransitGatewayConnectPeer{
+			s, err := Assignment(&g, &node, types.TransitGatewayConnectPeer{
 				TransitGatewayConnectPeerId: aws.String("tgw-connect-peer-00000000000000001"), ConnectPeerConfiguration: config,
-			})
+			}, 5)
 			if name == "valid" {
-				if err != nil || s.GRE.RemoteAddresses[0] != "169.254.100.2" {
+				if err != nil || s.AssignmentGeneration != 5 || s.GRE.RemoteAddresses[0] != "169.254.100.2" {
 					t.Fatalf("bad assignment: %+v %v", s, err)
 				}
 			} else if err == nil {

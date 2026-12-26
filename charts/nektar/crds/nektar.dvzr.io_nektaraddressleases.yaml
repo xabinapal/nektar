@@ -130,6 +130,10 @@ spec:
                 type: string
               creating:
                 type: boolean
+              draining:
+                description: Once retirement starts it must finish, even if placement
+                  changes again.
+                type: boolean
               transitGatewayOuterAddress:
                 type: string
             type: object

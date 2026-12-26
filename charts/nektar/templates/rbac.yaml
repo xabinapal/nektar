@@ -18,7 +18,13 @@ rules:
     verbs: [update]
   - apiGroups: [nektar.dvzr.io]
     resources: [nektartunnels]
-    verbs: [get, list, watch, create, delete]
+    verbs: [get, list, watch, create, update, delete]
+  - apiGroups: [nektar.dvzr.io]
+    resources: [nektaraddressleases]
+    verbs: [get, list, create, update, delete]
+  - apiGroups: [nektar.dvzr.io]
+    resources: [nektaraddressleases/status, nektaraddressleases/finalizers, nektartunnels/finalizers]
+    verbs: [update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

@@ -32,6 +32,9 @@ spec:
         - name: controller
           image: "{{ .Values.controller.image.repository }}:{{ default .Chart.AppVersion .Values.controller.image.tag }}"
           {{- include "nektar.container" (dict "Values" .Values "agent" false) | nindent 10 }}
-          {{- with .Values.controller.env }}
-          env: {{ toYaml . | nindent 12 }}
-          {{- end }}
+          env:
+            - name: AGENT_NODE_SELECTOR
+              value: {{ .Values.agent.nodeSelector | toJson | quote }}
+            {{- with .Values.controller.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
