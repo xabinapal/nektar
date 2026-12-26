@@ -32,6 +32,7 @@ RELEASE_ARTIFACTS := $(RELEASE_BINARIES) $(addsuffix .sbom.json,$(RELEASE_BINARI
 .PHONY: test test-unit test-integration build build-controller build-agent verify ci clean
 .PHONY: image image-controller image-agent image-check
 .PHONY: chart release-check release-binaries release-snapshot release-checksums release-image-check
+.PHONY: dev-up dev-status dev-down
 
 help: ## Show the canonical repository commands.
 	@awk 'BEGIN {FS = ":.*## "; print "Nektar development commands:"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-22s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -146,3 +147,12 @@ ci: verify security ## Run verification and the online dependency scan.
 
 clean: ## Remove local binaries and checksums.
 	@rm -f $(BINARIES) $(addsuffix .sha256,$(BINARIES))
+
+dev-up: ## Start the local Kind environment.
+	@sh dev/cluster.sh up
+
+dev-status: ## Inspect the local Kind environment.
+	@sh dev/cluster.sh status
+
+dev-down: ## Remove the local Kind environment.
+	@sh dev/cluster.sh down

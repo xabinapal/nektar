@@ -21,4 +21,12 @@ the Controller and Agent together. Chart tags (`chart-vX.Y.Z`) publish
 `oci://ghcr.io/dvzrio/charts/nektar`. Review and set `appVersion` manually
 when the chart is ready to target a different application release.
 
+## Local environment
+
+Run `make dev-up` to start a two-node Kind cluster with Cilium. This
+requires Docker with Linux GRE and BPF support, kubectl, Helm 4, jq and
+several GiB of free space. Go runs the pinned Kind version. The cluster
+uses `.local/kubeconfig`. Use `make dev-status` to inspect the lab and
+`make dev-down` to remove it.
+
 [Apache License 2.0](LICENSE)
