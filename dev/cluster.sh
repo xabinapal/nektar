@@ -4,9 +4,28 @@ set -eu
 export KUBECONFIG="$PWD/.local/kubeconfig"
 export KIND_EXPERIMENTAL_PROVIDER=docker
 export KIND_EXPERIMENTAL_DOCKER_NETWORK=nektar
+vip=198.51.100.10
 
 run_kind() {
     go run sigs.k8s.io/kind@v0.33.0 "$@"
+}
+
+router() {
+    docker exec nektar-router "$@"
+}
+
+check_tunnels() {
+    # Check return routing from both gateways to the separate client subnet.
+    for inside in 169.254.100.1 169.254.100.9; do
+        docker exec nektar-client ping -c 1 -W 2 "$inside" >/dev/null
+    done
+    # Interface-bound probes work even before the router learns the VIP.
+    for dev in gre1 gre2; do
+        router curl -fsS --interface "if!$dev" --max-time 3 --retry 4 --retry-all-errors \
+            "http://$vip:8080/hostname" | grep -Fxq echo
+        printf hostname | docker exec -i nektar-router socat -t 2 - \
+            "UDP4:$vip:8080,so-bindtodevice=$dev,readbytes=4" | grep -Fxq echo
+    done
 }
 
 # Never adopt or tear down another checkout's cluster.
@@ -22,6 +41,7 @@ else
     docker network create --label "nektar.checkout=$PWD" nektar
 fi
 
+clients=$(docker network ls -q --filter 'name=^nektar-clients$' --filter "label=nektar.checkout=$PWD")
 case "$1" in
     up)
         mkdir -p .local
@@ -37,13 +57,30 @@ case "$1" in
             --set k8sServiceHost="$gateway" --wait --timeout 5m
         kubectl wait --for=condition=Ready nodes --all --timeout=2m
         kubectl -n kube-system rollout status deployment/coredns --timeout=2m
+        if [ -z "$clients" ]; then
+            docker network create --subnet 203.0.113.0/24 --label "nektar.checkout=$PWD" nektar-clients
+        fi
+        sh dev/peer.sh
+        kubectl apply -f dev/scenarios/echo.yaml
+        kubectl wait --for=condition=Ready pod/echo --timeout=2m
+        kubectl wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}'="$vip" service/echo --timeout=1m
         ;;
     status)
         [ -s "$KUBECONFIG" ] || { echo "Run make dev-up first" >&2; exit 1; }
         kubectl get nodes -o wide
         kubectl -n kube-system get pods -o wide
+        kubectl get pod/echo service/echo -o wide
+        router ip -br addr
+        router ip route
+        ;;
+    test)
+        check_tunnels
         ;;
     down)
+        for id in $(docker ps -q --filter 'name=^/nektar-(client|router)$' --filter "label=nektar.checkout=$PWD"); do
+            docker rm -f "$id"
+        done
+        if [ -n "$clients" ]; then docker network rm "$clients"; fi
         run_kind delete cluster --name nektar
         docker network rm nektar
         ;;
