@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 
+	"k8s.io/client-go/kubernetes/scheme"
+
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -32,11 +34,12 @@ func Run(name string, opts ctrl.Options, setup func(context.Context, ctrl.Manage
 
 func start(ctx context.Context, opts ctrl.Options, setup func(context.Context, ctrl.Manager) error) error {
 	opts.Metrics.BindAddress = "0"
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), opts)
-	if err != nil {
+	opts.Scheme = scheme.Scheme
+	if err := api.AddToScheme(opts.Scheme); err != nil {
 		return err
 	}
-	if err := api.AddToScheme(mgr.GetScheme()); err != nil {
+	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), opts)
+	if err != nil {
 		return err
 	}
 	if err := setup(ctx, mgr); err != nil {
