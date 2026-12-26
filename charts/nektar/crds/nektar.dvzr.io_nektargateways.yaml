@@ -15,6 +15,9 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
+    - jsonPath: .status.desired
+      name: Desired
+      type: integer
     - jsonPath: .status.assigned
       name: Assigned
       type: integer
@@ -48,6 +51,35 @@ spec:
             properties:
               aws:
                 properties:
+                  insidePool:
+                    default: 169.254.0.0/16
+                    description: InsidePool optionally restricts peer allocation to
+                      a dedicated range.
+                    maxLength: 18
+                    type: string
+                    x-kubernetes-validations:
+                    - message: use an aligned IPv4 link-local pool with at least two
+                        /29s
+                      rule: isCIDR(self) && cidr('169.254.0.0/16').containsCIDR(cidr(self))
+                        && cidr(self).prefixLength() <= 28 && cidr(self) == cidr(self).masked()
+                  routeTables:
+                    description: RouteTables applies to each managed Connect attachment.
+                      Omit to observe AWS defaults.
+                    properties:
+                      association:
+                        pattern: ^tgw-rtb-[0-9a-f]{17}$
+                        type: string
+                      propagation:
+                        items:
+                          pattern: ^tgw-rtb-[0-9a-f]{17}$
+                          type: string
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                    required:
+                    - association
+                    - propagation
+                    type: object
                   transitGatewayID:
                     pattern: ^tgw-[0-9a-f]{17}$
                     type: string
@@ -69,6 +101,8 @@ spec:
                     minimum: 1
                     type: integer
                     x-kubernetes-validations:
+                    - message: local ASN is immutable
+                      rule: self == oldSelf
                     - message: reserved ASN
                       rule: self != 23456 && self != 65535
                 required:
@@ -76,6 +110,12 @@ spec:
                 type: object
               placement:
                 properties:
+                  mode:
+                    default: Fixed
+                    enum:
+                    - Fixed
+                    - All
+                    type: string
                   nodeSelector:
                     description: |-
                       A label selector is a label query over a set of resources. The result of matchLabels and
@@ -126,27 +166,77 @@ spec:
                     type: object
                     x-kubernetes-map-type: atomic
                     x-kubernetes-validations:
-                    - message: explicit gateway labels are required
-                      rule: has(self.matchLabels) && size(self.matchLabels) > 0
+                    - message: an explicit gateway selector is required
+                      rule: (has(self.matchLabels) && size(self.matchLabels) > 0)
+                        || (has(self.matchExpressions) && size(self.matchExpressions)
+                        > 0)
                   replicas:
-                    default: 2
+                    description: Fixed selects three nodes by default, leaving one
+                      spare Connect peer slot.
                     format: int32
-                    maximum: 4
                     minimum: 2
                     type: integer
                 required:
                 - nodeSelector
                 type: object
+                x-kubernetes-validations:
+                - message: omit replicas when selecting all gateway nodes
+                  rule: self.mode != 'All' || !has(self.replicas)
+              returnCIDRs:
+                description: ReturnCIDRs lists external client networks routed over
+                  each assigned tunnel.
+                items:
+                  maxLength: 18
+                  type: string
+                maxItems: 16
+                minItems: 1
+                type: array
+                x-kubernetes-validations:
+                - message: return networks must be disjoint
+                  rule: self.all(a, self.filter(b, cidr(a).containsCIDR(cidr(b))).size()
+                    == 1)
+                - message: return networks are immutable
+                  rule: self == oldSelf
+                - message: only explicit aligned IPv4 networks are allowed
+                  rule: self.all(c, isCIDR(c) && cidr(c).ip().family() == 4 && cidr(c).prefixLength()
+                    > 0 && cidr(c) == cidr(c).masked())
             required:
             - aws
             - bgp
             - placement
+            - returnCIDRs
             type: object
           status:
             properties:
               assigned:
                 format: int32
                 type: integer
+              attachments:
+                items:
+                  description: |-
+                    AttachmentStatus records a unique ownership tag before each EC2 create.
+                    An empty ID means the outcome still requires confirmation.
+                  properties:
+                    association:
+                      description: Observed routing on this attachment, including
+                        AWS-managed defaults.
+                      type: string
+                    id:
+                      type: string
+                    propagation:
+                      items:
+                        type: string
+                      type: array
+                    retiring:
+                      description: Retiring records removal of an observed attachment
+                        before issuing the delete.
+                      type: boolean
+                    token:
+                      type: string
+                  required:
+                  - token
+                  type: object
+                type: array
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current
@@ -206,6 +296,12 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              desired:
+                format: int32
+                type: integer
+              lastAssignmentGeneration:
+                format: int64
+                type: integer
               observed:
                 description: Observed counts current host observations. It does not
                   imply forwarding.
@@ -216,6 +312,7 @@ spec:
                 type: integer
             required:
             - assigned
+            - desired
             - observed
             type: object
         required:

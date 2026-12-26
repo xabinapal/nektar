@@ -34,19 +34,36 @@ func TestGatewayAPI(t *testing.T) {
 	gateway := &api.NektarGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
 		Spec: api.GatewaySpec{
-			AWS:       api.GatewayAWS{TransitGatewayID: "tgw-0123456789abcdef0", TransportAttachmentID: "tgw-attach-0123456789abcdef0"},
-			Placement: api.Placement{NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{"gateway": "yes"}}},
-			BGP:       api.GatewayBGP{LocalASN: 65010},
+			ReturnCIDRs: api.ReturnCIDRs{"203.0.113.0/24"},
+			AWS:         api.GatewayAWS{TransitGatewayID: "tgw-0123456789abcdef0", TransportAttachmentID: "tgw-attach-0123456789abcdef0"},
+			Placement:   api.Placement{NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{"gateway": "yes"}}},
+			BGP:         api.GatewayBGP{LocalASN: 65010},
 		},
 		Status: api.GatewayStatus{Assigned: 2},
 	}
 	ctx := t.Context()
 	for name, change := range map[string]func(*api.GatewaySpec){
-		"empty selector": func(s *api.GatewaySpec) { s.Placement.NodeSelector.MatchLabels = nil },
-		"single peer":    func(s *api.GatewaySpec) { s.Placement.Replicas = 1 },
-		"over quota":     func(s *api.GatewaySpec) { s.Placement.Replicas = 5 },
-		"invalid id":     func(s *api.GatewaySpec) { s.AWS.TransitGatewayID = "tgw-wrong" },
-		"reserved asn":   func(s *api.GatewaySpec) { s.BGP.LocalASN = 65535 },
+		"default route":        func(s *api.GatewaySpec) { s.ReturnCIDRs = api.ReturnCIDRs{"0.0.0.0/0"} },
+		"unaligned network":    func(s *api.GatewaySpec) { s.ReturnCIDRs = api.ReturnCIDRs{"10.1.1.1/24"} },
+		"overlapping networks": func(s *api.GatewaySpec) { s.ReturnCIDRs = api.ReturnCIDRs{"203.0.113.0/25", "203.0.113.0/24"} },
+		"duplicate network":    func(s *api.GatewaySpec) { s.ReturnCIDRs = api.ReturnCIDRs{"203.0.113.0/24", "203.0.113.0/24"} },
+		"outside link-local":   func(s *api.GatewaySpec) { s.AWS.InsidePool = "10.0.0.0/16" },
+		"missing propagation": func(s *api.GatewaySpec) {
+			s.AWS.RouteTables = &api.RouteTables{Association: "tgw-rtb-00000000000000001"}
+		},
+		"invalid propagation": func(s *api.GatewaySpec) {
+			s.AWS.RouteTables = &api.RouteTables{Association: "tgw-rtb-00000000000000001", Propagation: []string{"wrong"}}
+		},
+		"duplicate propagation": func(s *api.GatewaySpec) {
+			s.AWS.RouteTables = &api.RouteTables{Association: "tgw-rtb-00000000000000001", Propagation: []string{"tgw-rtb-00000000000000002", "tgw-rtb-00000000000000002"}}
+		},
+		"single subnet":     func(s *api.GatewaySpec) { s.AWS.InsidePool = "169.254.100.0/29" },
+		"empty selector":    func(s *api.GatewaySpec) { s.Placement.NodeSelector.MatchLabels = nil },
+		"single peer":       func(s *api.GatewaySpec) { s.Placement.Replicas = 1 },
+		"unknown placement": func(s *api.GatewaySpec) { s.Placement.Mode = "Random" },
+		"all plus replicas": func(s *api.GatewaySpec) { s.Placement.Mode = "All"; s.Placement.Replicas = 3 },
+		"invalid id":        func(s *api.GatewaySpec) { s.AWS.TransitGatewayID = "tgw-wrong" },
+		"reserved asn":      func(s *api.GatewaySpec) { s.BGP.LocalASN = 65535 },
 	} {
 		invalid := gateway.DeepCopy()
 		change(&invalid.Spec)
@@ -61,16 +78,29 @@ func TestGatewayAPI(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKeyFromObject(gateway), &saved); err != nil {
 		t.Fatal(err)
 	}
-	if saved.Spec.Placement.Replicas != 2 || saved.Status.Assigned != 0 {
-		t.Fatal("replica default or status isolation failed")
+	if saved.Spec.AWS.InsidePool != "169.254.0.0/16" || saved.Spec.AWS.RouteTables != nil || saved.Spec.Placement.Mode != "Fixed" || saved.Status.Assigned != 0 {
+		t.Fatal("placement default or status isolation failed")
 	}
 	saved.Status.ObservedGeneration = saved.Generation
 	saved.Spec.Placement.Replicas = 3
 	if err := c.Status().Update(ctx, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if saved.Spec.Placement.Replicas != 2 || saved.Generation != 1 || saved.Status.ObservedGeneration != 1 {
+	if saved.Spec.Placement.Replicas != 0 || saved.Generation != 1 || saved.Status.ObservedGeneration != 1 {
 		t.Fatal("status update changed spec or generation")
+	}
+	saved.Spec.Placement.Replicas = 10
+	if err := c.Update(ctx, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.Spec.Placement.Mode, saved.Spec.Placement.Replicas = "All", 0
+	if err := c.Update(ctx, &saved); err != nil {
+		t.Fatal(err)
+	}
+	changed := saved.DeepCopy()
+	changed.Spec.BGP.LocalASN++
+	if err := c.Update(ctx, changed); !apierrors.IsInvalid(err) {
+		t.Fatalf("expected immutable local ASN, got %v", err)
 	}
 	saved.Spec.AWS.TransitGatewayID = "tgw-00000000000000000"
 	if err := c.Update(ctx, &saved); !apierrors.IsInvalid(err) {

@@ -92,6 +92,12 @@ spec:
                 - localASN
                 - remoteASN
                 type: object
+              desiredState:
+                default: Present
+                enum:
+                - Present
+                - Absent
+                type: string
               gatewayRef:
                 properties:
                   name:
@@ -157,6 +163,17 @@ spec:
                 x-kubernetes-validations:
                 - message: node reference is immutable
                   rule: self == oldSelf
+              returnCIDRs:
+                items:
+                  maxLength: 18
+                  type: string
+                maxItems: 16
+                minItems: 1
+                type: array
+                x-kubernetes-validations:
+                - message: only explicit aligned IPv4 networks are allowed
+                  rule: self.all(c, isCIDR(c) && cidr(c).ip().family() == 4 && cidr(c).prefixLength()
+                    > 0 && cidr(c) == cidr(c).masked())
             required:
             - assignmentGeneration
             - aws
@@ -164,6 +181,7 @@ spec:
             - gatewayRef
             - gre
             - nodeRef
+            - returnCIDRs
             type: object
           status:
             properties:

@@ -134,6 +134,8 @@ func assignment(g *api.NektarGateway, n *corev1.Node, p types.TransitGatewayConn
 	}
 	slices.Sort(neighbors)
 	return api.TunnelSpec{
+		DesiredState:         "Present",
+		ReturnCIDRs:          g.Spec.ReturnCIDRs,
 		GatewayRef:           api.GatewayReference{Namespace: g.Namespace, Name: g.Name, UID: g.UID},
 		NodeRef:              api.NodeReference{Name: n.Name, UID: n.UID},
 		AssignmentGeneration: g.Generation,

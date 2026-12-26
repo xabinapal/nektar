@@ -4,10 +4,13 @@ metadata:
   name: lab
   namespace: nektar-system
 spec:
+  returnCIDRs: [203.0.113.0/24]
   aws:
+    insidePool: 169.254.100.0/25
     transitGatewayID: tgw-0123456789abcdef0
     transportAttachmentID: tgw-attach-0123456789abcdef0
   placement:
+    replicas: 2
     nodeSelector:
       matchLabels:
         nektar.dvzr.io/gateway-candidate: "true"

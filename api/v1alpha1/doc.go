@@ -12,7 +12,7 @@ import (
 var GroupVersion = schema.GroupVersion{Group: "nektar.dvzr.io", Version: "v1alpha1"}
 
 func AddToScheme(s *runtime.Scheme) error {
-	s.AddKnownTypes(GroupVersion, &NektarGateway{}, &NektarGatewayList{}, &NektarTunnel{}, &NektarTunnelList{})
+	s.AddKnownTypes(GroupVersion, &NektarGateway{}, &NektarGatewayList{}, &NektarTunnel{}, &NektarTunnelList{}, &NektarAddressLease{}, &NektarAddressLeaseList{})
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil
 }
