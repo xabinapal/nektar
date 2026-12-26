@@ -1,1 +1,5 @@
 * text=auto eol=lf
+
+# Generated, committed sources. Change their inputs and run `make generate`.
+/api/v1alpha1/zz_generated.deepcopy.go linguist-generated=true
+/charts/nektar/crds/*.yaml linguist-generated=true

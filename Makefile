@@ -3,7 +3,9 @@
 export GOWORK := off
 
 GO_PACKAGES := ./...
-GO_SOURCE_DIRS := cmd internal tests
+GO_SOURCE_DIRS := api cmd internal tests
+CONTROLLER_GEN := sigs.k8s.io/controller-tools/cmd/controller-gen@v0.21.0
+SETUP_ENVTEST := sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3
 GOLANGCI_LINT := github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 OSV_SCANNER := github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
 ACTIONLINT := github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
@@ -28,7 +30,7 @@ RELEASE_DIR := dist/app
 RELEASE_BINARIES := $(foreach cmd,$(COMMANDS),$(addprefix $(RELEASE_DIR)/nektar-$(cmd)_$(VERSION)_linux_,amd64 arm64))
 RELEASE_ARTIFACTS := $(RELEASE_BINARIES) $(addsuffix .sbom.json,$(RELEASE_BINARIES))
 
-.PHONY: help bootstrap fmt fmt-check lint security module-check
+.PHONY: help bootstrap generate generate-check fmt fmt-check lint security module-check
 .PHONY: test test-unit test-integration build build-controller build-agent verify ci clean
 .PHONY: image image-controller image-agent image-check
 .PHONY: chart release-check release-binaries release-snapshot release-checksums release-image-check
@@ -41,6 +43,14 @@ bootstrap: ## Check Go and download the locked module dependencies.
 	@expected="go$$(awk '/^go / {print $$2}' go.mod)"; actual="$$(go env GOVERSION)"; \
 	test "$$actual" = "$$expected" || { echo "$$expected is required (found $$actual)" >&2; exit 1; }
 	@go mod download
+
+generate: ## Regenerate Kubernetes deep copies and chart CRDs.
+	@go run $(CONTROLLER_GEN) object crd paths=./api/... output:crd:artifacts:config=charts/nektar/crds
+	@go tool goimports -w api/v1alpha1/zz_generated.deepcopy.go
+
+generate-check: generate ## Fail when generated sources differ from the committed files.
+	@git diff --exit-code HEAD -- api/v1alpha1/zz_generated.deepcopy.go charts/nektar/crds
+	@test -z "$$(git ls-files --others --exclude-standard -- api/v1alpha1/zz_generated.deepcopy.go charts/nektar/crds)"
 
 fmt: ## Format Go sources with goimports.
 	@go tool goimports -w $(GO_SOURCE_DIRS)
@@ -63,10 +73,11 @@ module-check: ## Check module consistency and downloaded dependencies.
 
 test: test-unit test-integration ## Run infrastructure-free tests.
 test-unit: ## Run package tests with the race detector.
-	@go test -race ./cmd/... ./internal/...
+	@go test -race ./api/... ./cmd/... ./internal/...
 
-test-integration: ## Check transitive Linux dependencies on both target architectures.
-	@go test -race -count=1 ./tests/integration/...
+test-integration: ## Test the API and Linux import boundaries.
+	@assets="$$(go run $(SETUP_ENVTEST) use -p path 1.36.2)" && \
+		KUBEBUILDER_ASSETS="$$assets" go test -race -count=1 ./tests/integration/...
 
 build: $(addprefix build-,$(COMMANDS)) ## Build Controller and Agent binaries with checksums.
 
@@ -143,7 +154,7 @@ release-image-check: release-snapshot ## Package and run the snapshot binaries w
 
 verify: fmt-check module-check lint test build ## Check sources, dependencies, tests and builds.
 
-ci: verify security ## Run verification and the online dependency scan.
+ci: verify security generate-check ## Verify, scan dependencies and check generated files.
 
 clean: ## Remove local binaries and checksums.
 	@rm -f $(BINARIES) $(addsuffix .sha256,$(BINARIES))

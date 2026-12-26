@@ -3,5 +3,6 @@
 !Makefile
 !go.mod
 !go.sum
+!api/**/*.go
 !cmd/**/*.go
 !internal/**/*.go
