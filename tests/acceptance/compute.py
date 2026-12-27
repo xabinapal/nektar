@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from ipaddress import IPv4Address
+from uuid import uuid4
 
 from botocore.exceptions import ClientError
 
@@ -300,6 +301,70 @@ def register(lab, workers):
         versions=[n["status"]["nodeInfo"] for n in get(lab, "nodes")["items"]],
     )
     return selected
+
+
+def replace(lab, state, node):
+    import kubeadm
+
+    old = state["workers"][node]
+    machines = instances(lab)
+    (victim,) = (
+        i for i in machines if i["InstanceId"] == old and tags(i)[ROLE].startswith("worker")
+    )
+    current = get(lab, "node", node)
+    if not any(
+        a["type"] == "InternalIP" and a["address"] == victim["PrivateIpAddress"]
+        for a in current["status"]["addresses"]
+    ):
+        raise ValueError("Worker address mismatch")
+    (lease,) = (
+        item
+        for item in get(lab, "nektaraddressleases")["items"]
+        if item["spec"]["nodeRef"]["uid"] == current["metadata"]["uid"]
+    )
+    lab.ec2.terminate_instances(InstanceIds=[old])
+    lab.ec2.get_waiter("instance_terminated").wait(InstanceIds=[old])
+    # Managed groups replace terminated instances automatically. Never remove a new Node.
+    observed = get(lab, "nodes")["items"]
+    if any(n["metadata"]["uid"] == current["metadata"]["uid"] for n in observed):
+        kubectl(
+            lab,
+            "delete",
+            "--raw",
+            f"/api/v1/nodes/{node}",
+            "-f",
+            "-",
+            stdin=json.dumps(
+                {
+                    "apiVersion": "v1",
+                    "kind": "DeleteOptions",
+                    "preconditions": {"uid": current["metadata"]["uid"]},
+                }
+            ),
+        )
+    meta = lease["metadata"]
+    kubectl(
+        lab, "annotate", "nektaraddresslease", meta["name"], PREFIX + "abandon-node=" + meta["uid"]
+    )
+    if lab.platform == "kubeadm":
+        (master,) = (i["InstanceId"] for i in machines if tags(i)[ROLE] == "control")
+        new = launch(lab, "worker-" + uuid4().hex[:8], victim["SubnetId"], victim["ImageId"])
+        nodes = ready(lab, 4)
+        command(lab, [new], kubeadm.INSTALL, timeout=600)
+        kubeadm.join(lab, master, [new])
+    else:
+        nodes = ready(lab, 3)
+    (worker,) = (
+        i
+        for i in nodes
+        if tags(i)[ROLE].startswith("worker") and i["InstanceId"] not in state["workers"].values()
+    )
+    fresh = register(lab, {worker["PrivateIpAddress"]: worker["InstanceId"]})
+    del state["workers"][node]
+    state["workers"].update(fresh)
+    (lab.path / "state.json").write_text(json.dumps(state))
+    lab.record("replaced worker", old=old, replacement=fresh)
+    return fresh
 
 
 def destroy(lab, errors):

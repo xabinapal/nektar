@@ -34,7 +34,6 @@ RELEASE_ARTIFACTS := $(RELEASE_BINARIES) $(addsuffix .sbom.json,$(RELEASE_BINARI
 .PHONY: test test-unit test-integration build build-controller build-agent verify ci clean
 .PHONY: image image-controller image-agent image-check
 .PHONY: chart release-check release-binaries release-snapshot release-checksums release-image-check
-.PHONY: acceptance-check
 .PHONY: dev-up dev-status dev-down test-kind test-reliability
 
 help: ## Show the canonical repository commands.
@@ -175,7 +174,22 @@ test-kind: ## Test operator reconciliation and multipath forwarding in Kind.
 test-reliability: ## Exercise failure and recovery in a disposable ten-node Kind lab.
 	@sh dev/cluster.sh reliability
 
+ACCEPTANCE_TARGETS := acceptance acceptance-up acceptance-status acceptance-deploy acceptance-test \
+	acceptance-down acceptance-list
+.PHONY: acceptance-check $(ACCEPTANCE_TARGETS)
+
 acceptance-check: ## Check the AWS harness offline.
 	@cd tests/acceptance && uv run --locked ruff format --check .
 	@cd tests/acceptance && uv run --locked ruff check .
 	@cd tests/acceptance && uv run --locked python -m unittest
+
+acceptance: ## Run and tear down an AWS lab (PLATFORM=kubeadm or eks).
+acceptance-up: ## Provision a temporary AWS lab and install the checkout.
+acceptance-status: ## Inspect the AWS lab.
+acceptance-deploy: ## Rebuild and upgrade Nektar in the running lab.
+acceptance-test: ## Verify TGW routes, GRE forwarding and Connect failover.
+acceptance-down: ## Remove the AWS lab.
+acceptance-list: ## Show the AWS lab in the selected account and region.
+
+$(ACCEPTANCE_TARGETS):
+	@cd tests/acceptance && uv run --locked python main.py $(patsubst acceptance-%,%,$@)

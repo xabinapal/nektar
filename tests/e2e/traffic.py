@@ -8,23 +8,30 @@ import socket
 import sys
 import time
 
-vip, mode = sys.argv[1:]
+vip, mode = sys.argv[1:3]
+single_client = sys.argv[3:] == ["--single-client"]
 target = (vip, 8080)
 
 
-def echo(size, until):
+def echo(size, until=None):
     conn = http.client.HTTPConnection(*target, timeout=3)
     payload = b"x" * size
     path = "/echo?msg=" + payload.decode()
     samples = []
-    while time.monotonic() < until:
+    while until is None or time.monotonic() < until:
         start = time.monotonic()
         conn.request("GET", path)
         if conn.getresponse().read() != payload:
             raise AssertionError("incorrect echo")
         samples.append(time.monotonic() - start)
+        if until is None:
+            break
     conn.close()
     return samples
+
+
+if single_client and mode == "check":
+    echo(16384)
 
 
 if mode == "bench":
@@ -61,7 +68,7 @@ def denied(kind, address):
 
 
 def monitor(kind, source):
-    address = (f"203.0.113.{source}", 0)
+    address = ("0.0.0.0" if single_client else f"203.0.113.{source}", 0)
     if source < 13:
         attempts = 0
         while mode == "check" or not os.path.exists("/tmp/stop"):
@@ -77,7 +84,8 @@ def monitor(kind, source):
     ok = failed = connects = consecutive = 0
     last = time.monotonic()
     longest = 0
-    while (ok < 10 if mode == "check" else not os.path.exists("/tmp/stop")):
+    count = 32 if single_client else 10
+    while (ok < count if mode == "check" else not os.path.exists("/tmp/stop")):
         try:
             if kind == "udp":
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -98,6 +106,9 @@ def monitor(kind, source):
                 data = conn.getresponse().read()
             if data.strip() != b"echo":
                 raise AssertionError((source, kind, data))
+            if single_client and mode == "recover" and ok == 0:
+                with open("/tmp/nektar-ready-" + kind, "w"):
+                    pass
             ok += 1
             consecutive += 1
             now = time.monotonic()
@@ -113,7 +124,7 @@ def monitor(kind, source):
     conn.close()
     longest = max(longest, time.monotonic() - last)
     if mode == "check":
-        return consecutive >= 10
+        return consecutive >= count
     print(f"{kind} via {source}: {ok} replies, {failed} errors, "
           f"{connects} TCP opens, longest gap {longest:.3f}s", flush=True)
     if mode == "steady":
@@ -122,8 +133,9 @@ def monitor(kind, source):
 
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
+    sources = (14,) if single_client else (11, 12, 13, 14)
     jobs = [pool.submit(monitor, kind, source)
-            for source in (11, 12, 13, 14)
+            for source in sources
             for kind in ("tcp", "udp")]
     jobs.append(pool.submit(monitor, "persistent", 14))
     if not all(job.result() for job in jobs):

@@ -289,3 +289,57 @@ class ComputeTest(unittest.TestCase):
             self.assertFalse(compute.destroy(self.run, errors))
         self.run.ec2.terminate_instances.assert_called_once_with(InstanceIds=["client"])
         self.assertEqual(len(errors), 1)
+
+    def test_replacement_checks_worker_and_terminates_before_approval(self):
+        lab = self.run
+        lab.record = Mock()
+        lab.ec2 = Mock()
+        state = {"workers": {"a": "i-old", "b": "i-keep"}}
+        worker = {
+            "PrivateIpAddress": "10.0.0.1",
+            "InstanceId": "i-old",
+            "Tags": lab.spec("instance", "worker")[0]["Tags"],
+        }
+        new = worker | {"PrivateIpAddress": "10.0.0.3", "InstanceId": "i-new"}
+        node = {
+            "metadata": {"uid": "old"},
+            "status": {"addresses": [{"type": "InternalIP", "address": "10.0.0.1"}]},
+        }
+        lease = {"metadata": {"uid": "exact", "name": "lease"}, "spec": {"nodeRef": {"uid": "old"}}}
+        (ROOT / ".local").mkdir(exist_ok=True)
+        with (
+            tempfile.TemporaryDirectory(dir=ROOT / ".local") as tmp,
+            patch("compute.instances", return_value=[worker, worker | {"InstanceId": "i-keep"}]),
+            patch("compute.get") as get,
+            patch("compute.ready", return_value=[new]),
+            patch("compute.register", return_value={"c": "i-new"}),
+            patch("compute.kubectl") as kube,
+        ):
+            lab.path = Path(tmp)
+            waiter = lab.ec2.get_waiter.return_value
+            get.side_effect = [node, {"items": [lease]}]
+            waiter.wait.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                compute.replace(lab, state, "a")
+            kube.assert_not_called()
+            lab.ec2.reset_mock()
+            waiter.wait.side_effect = None
+            get.side_effect = [node, {"items": [lease]}, {"items": [node]}]
+            self.assertEqual(compute.replace(lab, state, "a"), {"c": "i-new"})
+            lab.ec2.terminate_instances.assert_called_once_with(InstanceIds=["i-old"])
+            lab.ec2.get_waiter.assert_called_once_with("instance_terminated")
+            waiter.wait.assert_called_once_with(InstanceIds=["i-old"])
+            delete = kube.call_args_list[0]
+            self.assertEqual(delete.args[1:], ("delete", "--raw", "/api/v1/nodes/a", "-f", "-"))
+            self.assertEqual(json.loads(delete.kwargs["stdin"])["preconditions"], {"uid": "old"})
+            self.assertEqual(kube.call_args.args[-1], "nektar.dvzr.io/abandon-node=exact")
+            self.assertEqual(
+                json.loads((lab.path / "state.json").read_text())["workers"],
+                {"b": "i-keep", "c": "i-new"},
+            )
+            for observed in ([], [{"metadata": {"uid": "new"}}]):
+                kube.reset_mock()
+                get.side_effect = [node, {"items": [lease]}, {"items": observed}]
+                compute.replace(lab, {"workers": {"a": "i-old", "b": "i-keep"}}, "a")
+                kube.assert_called_once()
+                self.assertEqual(kube.call_args.args[1], "annotate")
