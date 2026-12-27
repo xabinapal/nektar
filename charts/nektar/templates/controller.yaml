@@ -38,3 +38,15 @@ spec:
             {{- with .Values.controller.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+{{- if gt (int .Values.controller.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-controller
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Release.Name }}-controller
+{{- end }}

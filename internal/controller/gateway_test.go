@@ -15,10 +15,30 @@ import (
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/dvzrio/nektar/internal/awsclient"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestTunnelHeartbeat(t *testing.T) {
+	old, now := metav1.NewTime(time.Now().Add(-30*time.Second)), metav1.Now()
+	a, b := new(api.NektarTunnel), new(api.NektarTunnel)
+	a.Status.LastChecked, b.Status.LastChecked = &old, &now
+	e := event.UpdateEvent{ObjectOld: a, ObjectNew: b}
+	if tunnelChanged(e) || a.Status.LastChecked == nil || b.Status.LastChecked == nil {
+		t.Fatal("healthy heartbeat should not enqueue a Gateway or modify cached status")
+	}
+	old = metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	if !tunnelChanged(e) {
+		t.Fatal("missed recovery from a stale observation")
+	}
+	old = now
+	b.Status.Interface = "nkt1"
+	if !tunnelChanged(e) {
+		t.Fatal("missed changed host observation")
+	}
+}
 
 func TestCurrentObservation(t *testing.T) {
 	var tunnel api.NektarTunnel

@@ -11,9 +11,12 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/smithy-go/middleware"
 	corev1 "k8s.io/api/core/v1"
+	discovery "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/util/flowcontrol"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -59,8 +62,17 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	r := &reconciler{Client: mgr.GetClient(), reader: mgr.GetAPIReader(), cloud: awsclient.New(cfg, string(system.UID)),
-		backoff: flowcontrol.NewBackOffWithJitter(2*time.Second, 45*time.Second, 0.25)}
+	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
+		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("NektarRequests", func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+			requests.WithLabelValues(stack.ID()).Inc()
+			return next.HandleInitialize(ctx, in)
+		}), middleware.Before)
+	})
+	r := &reconciler{
+		Client: mgr.GetClient(), reader: mgr.GetAPIReader(),
+		cloud:   awsclient.New(cfg, string(system.UID)),
+		backoff: flowcontrol.NewBackOffWithJitter(2*time.Second, 45*time.Second, 0.25),
+	}
 	if err := json.Unmarshal([]byte(os.Getenv("AGENT_NODE_SELECTOR")), &r.agentNodes); err != nil || len(r.agentNodes) == 0 {
 		return fmt.Errorf("AGENT_NODE_SELECTOR requires explicit Agent node labels")
 	}
@@ -68,17 +80,72 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 	changes := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 		return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() || e.ObjectNew.GetDeletionTimestamp() != nil && e.ObjectOld.GetDeletionTimestamp() == nil
 	}}
+	// Enqueue only from the local cache. A resync still covers missed events.
+	affected := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+		// EndpointSlice labels describe the slice. Match its parent Service.
+		if slice, ok := obj.(*discovery.EndpointSlice); ok {
+			var svc corev1.Service
+			key := client.ObjectKey{Namespace: slice.Namespace, Name: slice.Labels[discovery.LabelServiceName]}
+			if key.Name == "" || mgr.GetClient().Get(ctx, key, &svc) != nil {
+				return nil
+			}
+			obj = &svc
+		}
+		if svc, ok := obj.(*corev1.Service); ok && svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
+			return nil
+		}
+		var list api.NektarGatewayList
+		if err := mgr.GetClient().List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+			return nil
+		}
+		var keys []reconcile.Request
+		for i := range list.Items {
+			g := &list.Items[i]
+			if obj.GetNamespace() != "" {
+				if g.Spec.Services == nil {
+					continue
+				}
+				selector, err := metav1.LabelSelectorAsSelector(&g.Spec.Services.Selector)
+				if err != nil || !selector.Matches(labels.Set(obj.GetLabels())) {
+					continue
+				}
+			}
+			keys = append(keys, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(g)})
+		}
+		return keys
+	})
+	nodeChanges := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		a, b := e.ObjectOld.(*corev1.Node), e.ObjectNew.(*corev1.Node)
+		return readyNode(a) != readyNode(b) || internalIP(a) != internalIP(b) || a.Spec.Unschedulable != b.Spec.Unschedulable || !reflect.DeepEqual(a.Labels, b.Labels)
+	}}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&api.NektarGateway{}, builder.WithPredicates(changes)).
+		Watches(&corev1.Node{}, affected, builder.WithPredicates(nodeChanges)).
+		Watches(&corev1.Service{}, affected).
+		Watches(&discovery.EndpointSlice{}, affected).
 		Watches(&api.NektarTunnel{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 			ref := obj.(*api.NektarTunnel).Spec.GatewayRef
 			return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}}}
-		})).Complete(r)
+		}), builder.WithPredicates(predicate.Funcs{UpdateFunc: tunnelChanged})).Complete(r)
+}
+
+// Do not turn each healthy Agent heartbeat into a full EC2 inventory.
+// The periodic reconcile detects expiry even when the Agent is silent.
+func tunnelChanged(e event.UpdateEvent) bool {
+	a, b := e.ObjectOld.(*api.NektarTunnel), e.ObjectNew.(*api.NektarTunnel)
+	before, after := a.Status, b.Status
+	before.LastChecked, after.LastChecked = nil, nil
+	return a.Generation != b.Generation || !reflect.DeepEqual(a.Finalizers, b.Finalizers) ||
+		!reflect.DeepEqual(a.DeletionTimestamp, b.DeletionTimestamp) ||
+		stale(a) != stale(b) || !reflect.DeepEqual(before, after)
 }
 
 func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var g api.NektarGateway
 	if err := r.reader.Get(ctx, req.NamespacedName, &g); err != nil {
+		if client.IgnoreNotFound(err) == nil {
+			forgetMetrics(req.Namespace, req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	deleting := !g.DeletionTimestamp.IsZero()
@@ -176,6 +243,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, err
 		}
 	}
+	observeGateway(&g, condition, before)
 	return ctrl.Result{RequeueAfter: delay}, nil
 }
 

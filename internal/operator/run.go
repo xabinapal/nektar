@@ -33,7 +33,9 @@ func Run(name string, opts ctrl.Options, setup func(context.Context, ctrl.Manage
 }
 
 func start(ctx context.Context, opts ctrl.Options, setup func(context.Context, ctrl.Manager) error) error {
-	opts.Metrics.BindAddress = "0"
+	if opts.Metrics.BindAddress == "" {
+		opts.Metrics.BindAddress = "0"
+	}
 	opts.Scheme = scheme.Scheme
 	if err := api.AddToScheme(opts.Scheme); err != nil {
 		return err
