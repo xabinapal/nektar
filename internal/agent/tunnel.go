@@ -93,7 +93,15 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		meta.SetStatusCondition(&status.Conditions, attached)
 	}
-	if !reflect.DeepEqual(t.Status, status) {
+	// Refresh unchanged observations at a lower rate than local drift checks.
+	status.LastChecked = t.Status.LastChecked
+	changed := !reflect.DeepEqual(t.Status, status)
+	if t.Spec.DesiredState == "Present" && (status.LastChecked == nil || time.Since(status.LastChecked.Time) >= 30*time.Second || changed) {
+		now := metav1.Now()
+		status.LastChecked = &now
+		changed = true
+	}
+	if changed {
 		t.Status = status
 		// Update carries resourceVersion so a changed assignment invalidates this observation.
 		if err := r.Status().Update(ctx, &t); err != nil {

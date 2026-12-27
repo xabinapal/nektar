@@ -131,6 +131,8 @@ type BGPStatus struct {
 }
 
 type GatewayStatus struct {
+	// UnavailableNodes retain their reservations independently of live capacity.
+	UnavailableNodes []string `json:"unavailableNodes,omitempty"`
 	// +listType=map
 	// +listMapKey=node
 	BGP              []BGPStatus       `json:"bgp,omitempty"`

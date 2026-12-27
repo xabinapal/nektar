@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"net/netip"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 )
@@ -25,6 +27,102 @@ func internalIP(n *corev1.Node) string {
 	return ""
 }
 
+func readyNode(n *corev1.Node) bool {
+	return n.DeletionTimestamp == nil && internalIP(n) != "" && slices.ContainsFunc(n.Status.Conditions, func(c corev1.NodeCondition) bool {
+		return c.Type == corev1.NodeReady && c.Status == corev1.ConditionTrue
+	})
+}
+
+func matchesHost(n *corev1.Node, l *api.NektarAddressLease) bool {
+	return n.UID == l.Spec.NodeRef.UID && n.Name == l.Spec.NodeRef.Name && internalIP(n) == l.Spec.ApplianceOuterAddress && readyNode(n)
+}
+
+// A Ready kubelet is not proof that its Agent can maintain a tunnel.
+// An initial observation or a legacy Agent need not have a heartbeat.
+func failedPath(l *api.NektarAddressLease, t *api.NektarTunnel) bool {
+	if t.Spec.GatewayRef != l.Spec.GatewayRef || t.Spec.NodeRef != l.Spec.NodeRef ||
+		t.Spec.AssignmentGeneration != l.Spec.AssignmentGeneration || t.Spec.AWS.ConnectPeerID != l.Status.ConnectPeerID ||
+		t.DeletionTimestamp != nil || t.Spec.DesiredState != "Present" {
+		return false
+	}
+	if stale(t) {
+		return true
+	}
+	if l.Status.Published {
+		return observedStatus(t, "HostObserved", metav1.ConditionFalse) || observedStatus(t, "CiliumAttached", metav1.ConditionFalse)
+	}
+	// Startup may take several Agent passes. A working legacy Agent has
+	// current conditions even when it does not report a heartbeat.
+	return !t.CreationTimestamp.IsZero() && time.Since(t.CreationTimestamp.Time) >= 30*time.Second &&
+		(!current(t, "HostObserved") || !current(t, "CiliumAttached"))
+}
+
+func (r *reconciler) observeHosts(ctx context.Context, g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]*api.NektarAddressLease) error {
+	for _, l := range owned {
+		available := slices.ContainsFunc(nodes, func(n corev1.Node) bool { return matchesHost(&n, l) })
+		if available && !l.Status.Draining && l.Status.ConnectPeerID != "" {
+			var t api.NektarTunnel
+			err := r.reader.Get(ctx, client.ObjectKey{Name: tunnelName(l)}, &t)
+			if client.IgnoreNotFound(err) != nil {
+				return err
+			}
+			available = !failedPath(l, &t)
+		}
+		if available != (l.Status.UnavailableSince == nil) {
+			l.Status.UnavailableSince = nil
+			if !available {
+				now := metav1.Now()
+				l.Status.UnavailableSince = &now
+			}
+			if err := r.Status().Update(ctx, l); err != nil {
+				return err
+			}
+		}
+		if !available {
+			g.Status.UnavailableNodes = append(g.Status.UnavailableNodes, l.Spec.NodeRef.Name)
+		}
+	}
+	slices.Sort(g.Status.UnavailableNodes)
+	return nil
+}
+
+// Hostnames own cluster-wide Cilium resources. Outer addresses are
+// reserved within a Transit Gateway, even across Node UID changes.
+func occupiedNodes(nodes []corev1.Node, leases []api.NektarAddressLease, ref api.GatewayReference, scope string) map[types.UID]bool {
+	occupied := make(map[types.UID]bool)
+	for i := range leases {
+		spec := &leases[i].Spec
+		if spec.GatewayRef == ref {
+			continue
+		}
+		for j := range nodes {
+			n := &nodes[j]
+			if n.UID == spec.NodeRef.UID || n.Name == spec.NodeRef.Name || spec.Scope == scope && internalIP(n) == spec.ApplianceOuterAddress {
+				occupied[n.UID] = true
+			}
+		}
+	}
+	return occupied
+}
+
+// Unreachable reservations still consume real peer slots and subnets.
+func availableNodes(list *corev1.NodeList, owned map[types.UID]*api.NektarAddressLease) bool {
+	waiting := false
+	for id, l := range owned {
+		if l.Status.UnavailableSince == nil {
+			continue
+		}
+		delete(owned, id)
+		if time.Since(l.Status.UnavailableSince.Time) < 30*time.Second {
+			waiting = true
+		}
+		list.Items = slices.DeleteFunc(list.Items, func(n corev1.Node) bool {
+			return n.Name == l.Spec.NodeRef.Name || internalIP(&n) == l.Spec.ApplianceOuterAddress
+		})
+	}
+	return waiting
+}
+
 func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]*api.NektarAddressLease, occupied map[types.UID]bool, services []service) ([]*corev1.Node, error) {
 	p := g.Spec.Placement
 	selector, err := metav1.LabelSelectorAsSelector(&p.NodeSelector)
@@ -32,25 +130,24 @@ func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]
 		return nil, errPlacement
 	}
 	var candidates []*corev1.Node
+	var blocked error
 	seen := 0
 	scores := make(map[types.UID][32]byte)
 	for i := range nodes {
 		n := &nodes[i]
 		ip := internalIP(n)
-		ready := n.DeletionTimestamp == nil && ip != "" && slices.ContainsFunc(n.Status.Conditions, func(c corev1.NodeCondition) bool {
-			return c.Type == corev1.NodeReady && c.Status == corev1.ConditionTrue
-		})
+		ready := readyNode(n)
 		if l := owned[n.UID]; l != nil {
 			if !ready || l.Spec.NodeRef.Name != n.Name || l.Spec.ApplianceOuterAddress != ip || l.Spec.LocalASN != g.Spec.BGP.LocalASN {
 				return nil, errPlacement
 			}
 			seen++
 		}
-		if ready && selector.Matches(labels.Set(n.Labels)) {
+		if ready && (!n.Spec.Unschedulable || owned[n.UID] != nil) && selector.Matches(labels.Set(n.Labels)) {
 			// Only one Gateway can own this node's Cilium BGP configuration.
 			if occupied[n.UID] {
 				if p.Mode == "All" || owned[n.UID] != nil {
-					return nil, errPlacement
+					blocked = errPlacement
 				}
 				continue
 			}
@@ -66,7 +163,7 @@ func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]
 	}
 	g.Status.Desired = int32(want)
 	// Missing or unhealthy assigned nodes are not permission to destroy peers.
-	if seen != len(owned) || want < 2 || want > len(candidates) {
+	if seen != len(owned) {
 		return nil, errPlacement
 	}
 
@@ -80,6 +177,13 @@ func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]
 		if owned[n.UID] != nil {
 			incumbents = append(incumbents, n)
 		}
+	}
+	// Block expansion and retirement, but let verified incumbents resume
+	// advertising even when full placement is impossible.
+	if blocked != nil || want < 2 || want > len(candidates) {
+		g.Status.PendingPlacement = nil
+		coverage(g, services, candidates, incumbents)
+		return incumbents, errPlacement
 	}
 	chosen := candidates
 	if want < len(candidates) {

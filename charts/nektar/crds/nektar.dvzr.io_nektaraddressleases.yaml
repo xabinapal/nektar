@@ -140,6 +140,11 @@ spec:
                 type: boolean
               transitGatewayOuterAddress:
                 type: string
+              unavailableSince:
+                description: UnavailableSince starts the replacement grace period,
+                  never a deletion deadline.
+                format: date-time
+                type: string
             type: object
         required:
         - spec

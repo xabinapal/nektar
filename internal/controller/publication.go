@@ -12,7 +12,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 )
@@ -87,26 +86,14 @@ func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, nodes [
 			continue
 		}
 		var keep []string
-		if invalid == nil && !l.Status.Draining && slices.ContainsFunc(nodes, func(n corev1.Node) bool {
-			return n.UID == id && selector.Matches(labels.Set(n.Labels))
+		if invalid == nil && l.Status.UnavailableSince == nil && !l.Status.Draining && slices.ContainsFunc(nodes, func(n corev1.Node) bool {
+			return n.UID == id && matchesHost(&n, l) && selector.Matches(labels.Set(n.Labels))
 		}) {
 			prior := admitted(u)
 			for _, s := range services {
 				if s.eligible(l.Spec.NodeRef.Name) && prior[s.Name] {
 					keep = append(keep, s.Name)
 				}
-			}
-		}
-		if len(keep) > 0 {
-			var t api.NektarTunnel
-			if err := r.reader.Get(ctx, client.ObjectKey{Name: tunnelName(l)}, &t); err != nil {
-				if client.IgnoreNotFound(err) != nil {
-					return err
-				}
-			} else if t.Spec.GatewayRef == l.Spec.GatewayRef && t.Spec.NodeRef == l.Spec.NodeRef &&
-				t.Spec.AssignmentGeneration == l.Spec.AssignmentGeneration && t.Spec.AWS.ConnectPeerID == l.Status.ConnectPeerID &&
-				(observedStatus(&t, "HostObserved", metav1.ConditionFalse) || observedStatus(&t, "CiliumAttached", metav1.ConditionFalse)) {
-				keep = nil
 			}
 		}
 		if len(keep) == 0 {

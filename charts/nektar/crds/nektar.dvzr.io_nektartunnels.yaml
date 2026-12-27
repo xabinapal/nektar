@@ -249,6 +249,10 @@ spec:
                 x-kubernetes-list-type: map
               interface:
                 type: string
+              lastChecked:
+                description: LastChecked is absent on agents predating periodic observations.
+                format: date-time
+                type: string
               mtu:
                 format: int32
                 type: integer

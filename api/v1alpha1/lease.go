@@ -43,6 +43,8 @@ type AddressLeaseSpec struct {
 }
 
 type AddressLeaseStatus struct {
+	// UnavailableSince starts the replacement grace period, never a deletion deadline.
+	UnavailableSince *metav1.Time `json:"unavailableSince,omitempty"`
 	// Published requires a live withdrawal observation before BGP teardown.
 	Published bool `json:"published,omitempty"`
 	// Once retirement starts it must finish, even if placement changes again.

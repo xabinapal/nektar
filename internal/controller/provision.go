@@ -31,7 +31,6 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		return err
 	}
 	owned := make(map[types.UID]*api.NektarAddressLease)
-	occupied := make(map[types.UID]bool)
 	for i := range leases.Items {
 		l := &leases.Items[i]
 		if l.Spec.GatewayRef == gatewayRef(g) {
@@ -40,8 +39,6 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			}
 			owned[l.Spec.NodeRef.UID] = l
 			g.Status.LastAssignmentGeneration = max(g.Status.LastAssignmentGeneration, l.Spec.AssignmentGeneration)
-		} else {
-			occupied[l.Spec.NodeRef.UID] = true
 		}
 	}
 	deleting := g.DeletionTimestamp != nil
@@ -54,6 +51,9 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	var services []service
 	if !deleting {
 		if err := r.reader.List(ctx, &list, r.agentNodes); err != nil {
+			return err
+		}
+		if err := r.observeHosts(ctx, g, list.Items, owned); err != nil {
 			return err
 		}
 		var err error
@@ -117,26 +117,40 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		}
 	}
 
-	// A rollback can select a node whose host or peer is already disappearing.
-	// Finish that generation before allocating a new one.
-	for _, l := range owned {
-		if l.Status.Draining {
-			return r.removeLease(ctx, g, inv, l)
-		}
-	}
-
 	if deleting {
 		for _, l := range owned {
 			return r.removeLease(ctx, g, inv, l)
 		}
 		return r.removeAttachment(ctx, g, inv, found, 0)
 	}
+	// Keep a committed drain moving, even after rollback. While blocked,
+	// refresh only verified survivors. Never reuse the retiring node.
+	var drain error
+	for id, l := range owned {
+		if l.Status.Draining {
+			drain = r.removeLease(ctx, g, inv, l)
+			delete(owned, id)
+			list.Items = slices.DeleteFunc(list.Items, func(n corev1.Node) bool { return n.UID == id })
+			break
+		}
+	}
+	waiting := availableNodes(&list, owned)
 	if inv.ASN == int64(g.Spec.BGP.LocalASN) {
 		return fmt.Errorf("eBGP requires different ASNs")
 	}
-	nodes, err := selectNodes(g, list.Items, owned, occupied, services)
-	if err != nil {
-		return err
+	occupied := occupiedNodes(list.Items, leases.Items, gatewayRef(g), inv.Scope)
+	nodes, blocked := selectNodes(g, list.Items, owned, occupied, services)
+	if waiting {
+		blocked = errUnavailable
+	}
+	if drain != nil {
+		blocked = drain
+	}
+	if blocked != nil {
+		nodes = slices.DeleteFunc(nodes, func(n *corev1.Node) bool {
+			l := owned[n.UID]
+			return l == nil || l.Status.TransitGatewayOuterAddress == ""
+		})
 	}
 	addresses := make([]string, len(nodes))
 	for i, n := range nodes {
@@ -155,7 +169,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	free, least, target := 0, peersPerAttachment, ""
 	for i, ref := range g.Status.Attachments {
 		a := found[ref.Token]
-		if counts[ref.ID] == 0 && (need == 0 || (a != nil && (a.State == "deleting" || a.State == "deleted"))) {
+		if blocked == nil && counts[ref.ID] == 0 && (need == 0 || (a != nil && (a.State == "deleting" || a.State == "deleted"))) {
 			return r.removeAttachment(ctx, g, inv, found, i)
 		}
 		if a == nil {
@@ -190,6 +204,10 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 				return err
 			}
 		}
+	}
+
+	if blocked != nil {
+		return blocked
 	}
 
 	var next *api.NektarAddressLease

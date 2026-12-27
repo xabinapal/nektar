@@ -90,12 +90,14 @@ type TunnelBGP struct {
 }
 
 type TunnelStatus struct {
-	ObservedGeneration   int64     `json:"observedGeneration,omitempty"`
-	AssignmentGeneration int64     `json:"assignmentGeneration,omitempty"`
-	NodeUID              types.UID `json:"nodeUID,omitempty"`
-	Interface            string    `json:"interface,omitempty"`
-	MTU                  int32     `json:"mtu,omitempty"`
-	Routes               []string  `json:"routes,omitempty"`
+	// LastChecked is absent on agents predating periodic observations.
+	LastChecked          *metav1.Time `json:"lastChecked,omitempty"`
+	ObservedGeneration   int64        `json:"observedGeneration,omitempty"`
+	AssignmentGeneration int64        `json:"assignmentGeneration,omitempty"`
+	NodeUID              types.UID    `json:"nodeUID,omitempty"`
+	Interface            string       `json:"interface,omitempty"`
+	MTU                  int32        `json:"mtu,omitempty"`
+	Routes               []string     `json:"routes,omitempty"`
 	// RPFilter reports the effective IPv4 reverse-path filter on the GRE device.
 	RPFilter string `json:"rpFilter,omitempty"`
 	// +listType=map

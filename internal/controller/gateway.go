@@ -36,6 +36,7 @@ var (
 	errPending     = errors.New("waiting for current Connect resources")
 	errUncertain   = errors.New("waiting for confirmation of a previous create")
 	errCapacity    = errors.New("insufficient Connect peer capacity")
+	errUnavailable = errors.New("gateway node unavailable, retaining its peer and subnet")
 	errPlacement   = errors.New("cannot match the requested gateway nodes")
 )
 
@@ -87,6 +88,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	g.Status.Assigned, g.Status.Observed = 0, 0
 	g.Status.Services = nil
 	g.Status.BGP = nil
+	g.Status.UnavailableNodes = nil
 	err := r.sync(ctx, &g)
 	if deleting && err == nil {
 		controllerutil.RemoveFinalizer(&g, finalizer)
@@ -117,6 +119,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		condition.Reason, condition.Message = "InvalidReturnNetworks", err.Error()
 	case errors.Is(err, errServiceSelector):
 		condition.Reason, condition.Message = "InvalidServiceSelector", errServiceSelector.Error()
+	case errors.Is(err, errUnavailable):
+		condition.Reason, condition.Message = "NodeUnavailable", err.Error()
 	case errors.Is(err, errPlacement):
 		condition.Reason, condition.Message = "PlacementBlocked", errPlacement.Error()
 	default:
@@ -154,7 +158,20 @@ func tunnelName(l *api.NektarAddressLease) string {
 	return fmt.Sprintf("tunnel-%s-%s-%d", l.Spec.GatewayRef.UID, l.Spec.NodeRef.UID, l.Spec.AssignmentGeneration)
 }
 
+// Older Agents only write on a status change. Once heartbeats are present,
+// require a recent observation before admitting or retaining a path.
+func stale(t *api.NektarTunnel) bool {
+	if t.Status.LastChecked == nil {
+		return false
+	}
+	age := time.Since(t.Status.LastChecked.Time)
+	return age > 90*time.Second || age < -30*time.Second
+}
+
 func current(t *api.NektarTunnel, kind string) bool {
+	if kind != "HostStateRemoved" && stale(t) {
+		return false
+	}
 	return observedStatus(t, kind, metav1.ConditionTrue)
 }
 

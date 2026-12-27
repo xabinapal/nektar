@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/dvzrio/nektar/internal/awsclient"
@@ -26,6 +27,10 @@ func TestCurrentObservation(t *testing.T) {
 		t.Fatal("missing current observation")
 	}
 	for _, change := range []func(*api.TunnelStatus){
+		func(s *api.TunnelStatus) {
+			old := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+			s.LastChecked = &old
+		},
 		func(s *api.TunnelStatus) { s.NodeUID = "previous" },
 		func(s *api.TunnelStatus) { s.ObservedGeneration-- },
 		func(s *api.TunnelStatus) { s.AssignmentGeneration-- },
