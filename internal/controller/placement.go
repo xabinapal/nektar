@@ -53,7 +53,7 @@ func failedPath(l *api.NektarAddressLease, t *api.NektarTunnel) bool {
 	}
 	// Startup may take several Agent passes. A working legacy Agent has
 	// current conditions even when it does not report a heartbeat.
-	return !t.CreationTimestamp.IsZero() && time.Since(t.CreationTimestamp.Time) >= 30*time.Second &&
+	return !t.CreationTimestamp.IsZero() && time.Since(t.CreationTimestamp.Time) >= replacementGrace &&
 		(!current(t, "HostObserved") || !current(t, "CiliumAttached"))
 }
 
@@ -113,7 +113,7 @@ func availableNodes(list *corev1.NodeList, owned map[types.UID]*api.NektarAddres
 			continue
 		}
 		delete(owned, id)
-		if time.Since(l.Status.UnavailableSince.Time) < 30*time.Second {
+		if time.Since(l.Status.UnavailableSince.Time) < replacementGrace {
 			waiting = true
 		}
 		list.Items = slices.DeleteFunc(list.Items, func(n corev1.Node) bool {

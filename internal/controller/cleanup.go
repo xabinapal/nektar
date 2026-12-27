@@ -3,16 +3,44 @@ package controller
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 	"github.com/dvzrio/nektar/internal/awsclient"
 )
+
+const replacementGrace = 30 * time.Second
+
+// Approval on the cluster-scoped reservation is bound
+// to its UID so reusing a /29 cannot transfer authorization.
+func approved(l *api.NektarAddressLease, action string) bool {
+	return l.UID != "" && l.Annotations[api.GroupVersion.Group+"/"+action] == string(l.UID)
+}
+
+// An unreachable kubelet, a cordon or a missing Agent label is insufficient.
+// Read the unfiltered Node immediately before exercising the exception.
+func (r *reconciler) lostNode(ctx context.Context, l *api.NektarAddressLease) (bool, error) {
+	if !approved(l, "abandon-node") {
+		return false, nil
+	}
+	var node corev1.Node
+	err := r.reader.Get(ctx, client.ObjectKey{Name: l.Spec.NodeRef.Name}, &node)
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return node.UID != l.Spec.NodeRef.UID, nil
+}
 
 func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv *awsclient.Inventory, l *api.NektarAddressLease) error {
 	p, err := r.cloud.Peer(inv, g, l)
@@ -36,10 +64,17 @@ func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv 
 		}
 		return errPending
 	}
-	if err := r.withdraw(ctx, l); err != nil {
+	lost, err := r.lostNode(ctx, l)
+	if err != nil {
 		return err
 	}
-	if err := r.removeHost(ctx, l); err != nil {
+	if lost {
+		ctrl.LoggerFrom(ctx).Info("Explicitly abandoning unverified node cleanup", "node", l.Spec.NodeRef, "leaseUID", l.UID, "peer", l.Status.ConnectPeerID)
+	}
+	if err := r.withdraw(ctx, l, lost); err != nil {
+		return err
+	}
+	if err := r.removeHost(ctx, l, lost); err != nil {
 		return err
 	}
 	switch {
@@ -113,7 +148,7 @@ func (r *reconciler) removeAttachment(ctx context.Context, g *api.NektarGateway,
 
 // A namespaced Gateway cannot own cluster-scoped objects via ownerReferences.
 // Retain the assignment until its exact host generation acknowledges removal.
-func (r *reconciler) removeHost(ctx context.Context, l *api.NektarAddressLease) error {
+func (r *reconciler) removeHost(ctx context.Context, l *api.NektarAddressLease, lost bool) error {
 	var t api.NektarTunnel
 	err := r.reader.Get(ctx, client.ObjectKey{Name: tunnelName(l)}, &t)
 	if apierrors.IsNotFound(err) {
@@ -132,7 +167,7 @@ func (r *reconciler) removeHost(ctx context.Context, l *api.NektarAddressLease) 
 	case t.Spec.DesiredState != "Absent":
 		t.Spec.DesiredState = "Absent"
 		err = r.Update(ctx, &t)
-	case !current(&t, "HostStateRemoved"):
+	case !lost && !current(&t, "HostStateRemoved"):
 		return errPending
 	case t.DeletionTimestamp == nil:
 		err = r.Delete(ctx, &t, client.Preconditions{UID: &t.UID})

@@ -229,11 +229,11 @@ func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev
 
 // Remove the selector first. Wait for Cilium to release its per-node BGP
 // instance before permitting the Agent to dismantle the GRE link.
-func (r *reconciler) withdraw(ctx context.Context, l *api.NektarAddressLease) error {
+func (r *reconciler) withdraw(ctx context.Context, l *api.NektarAddressLease, lost bool) error {
 	if err := r.deleteConfig(ctx, l, advertisement); err != nil {
 		return err
 	}
-	if l.Status.Published {
+	if l.Status.Published && !lost {
 		if err := r.confirmRoutes(ctx, l, 0); err != nil {
 			return err
 		}

@@ -35,7 +35,19 @@ func (r *reconciler) confirmRoutes(ctx context.Context, l *api.NektarAddressLeas
 	if t.Spec.NodeRef != l.Spec.NodeRef || t.Spec.GatewayRef != l.Spec.GatewayRef || t.Spec.AWS.ConnectPeerID != l.Status.ConnectPeerID || t.Spec.AssignmentGeneration != l.Spec.AssignmentGeneration {
 		return errBGPConflict
 	}
-	ip, err := netip.ParseAddr(l.Spec.ApplianceOuterAddress)
+	// Never accept counters served by a different node reusing the IP.
+	var node corev1.Node
+	if err := r.reader.Get(ctx, client.ObjectKey{Name: l.Spec.NodeRef.Name}, &node); err != nil {
+		return err
+	}
+	if node.UID != l.Spec.NodeRef.UID || !readyNode(&node) {
+		return errObservation
+	}
+	address := internalIP(&node)
+	if address != l.Spec.ApplianceOuterAddress && expected != 0 {
+		return errObservation
+	}
+	ip, err := netip.ParseAddr(address)
 	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
 		return errPlacement
 	}

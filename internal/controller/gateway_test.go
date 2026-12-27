@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/dvzrio/nektar/internal/awsclient"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -79,5 +82,41 @@ func TestAttachmentCheckpoints(t *testing.T) {
 	found := map[string]*types.TransitGatewayConnect{"token": {State: "available"}}
 	if err := r.removeAttachment(ctx, g, inv, found, 0); !errors.Is(err, errPending) || !g.Status.Attachments[0].Retiring {
 		t.Fatal("did not checkpoint retirement before deletion")
+	}
+}
+
+type nodeReader struct {
+	client.Reader
+	node corev1.Node
+	err  error
+}
+
+func (n nodeReader) Get(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	*obj.(*corev1.Node) = n.node
+	return n.err
+}
+func TestAbandonmentRequiresIndependentNodeIdentity(t *testing.T) {
+	l := &api.NektarAddressLease{}
+	l.UID = "current"
+	l.Spec.NodeRef = api.NodeReference{Name: "node", UID: "original"}
+	l.Annotations = map[string]string{"nektar.dvzr.io/abandon-node": "previous"}
+	r := reconciler{}
+	if lost, err := r.lostNode(t.Context(), l); lost || err != nil {
+		t.Fatal("inherited approval")
+	}
+	l.Annotations["nektar.dvzr.io/abandon-node"] = "current"
+	for _, tc := range []struct {
+		reader nodeReader
+		want   bool
+	}{
+		{nodeReader{node: corev1.Node{ObjectMeta: metav1.ObjectMeta{UID: "original"}}}, false},
+		{nodeReader{err: context.DeadlineExceeded}, false},
+		{nodeReader{node: corev1.Node{ObjectMeta: metav1.ObjectMeta{UID: "replacement"}}}, true},
+		{nodeReader{err: apierrors.NewNotFound(corev1.Resource("nodes"), "node")}, true},
+	} {
+		r.reader = tc.reader
+		if got, err := r.lostNode(t.Context(), l); got != tc.want || (errors.Is(tc.reader.err, context.DeadlineExceeded) && err == nil) {
+			t.Fatalf("unexpected abandonment %v, %v", got, err)
+		}
 	}
 }

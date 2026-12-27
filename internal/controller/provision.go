@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	corev1 "k8s.io/api/core/v1"
@@ -117,6 +118,17 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		}
 	}
 
+	var changed *api.NektarAddressLease
+	var address string
+	for i := range list.Items {
+		n := &list.Items[i]
+		l := owned[n.UID]
+		if l != nil && l.Status.UnavailableSince != nil && time.Since(l.Status.UnavailableSince.Time) >= replacementGrace &&
+			readyNode(n) && internalIP(n) != l.Spec.ApplianceOuterAddress {
+			changed, address = l, internalIP(n)
+			break
+		}
+	}
 	if deleting {
 		for _, l := range owned {
 			return r.removeLease(ctx, g, inv, l)
@@ -132,6 +144,15 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			delete(owned, id)
 			list.Items = slices.DeleteFunc(list.Items, func(n corev1.Node) bool { return n.UID == id })
 			break
+		}
+	}
+	if drain == nil {
+		for _, l := range owned {
+			if lost, err := r.lostNode(ctx, l); err != nil {
+				return err
+			} else if lost {
+				return r.removeLease(ctx, g, inv, l)
+			}
 		}
 	}
 	waiting := availableNodes(&list, owned)
@@ -206,6 +227,14 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		}
 	}
 
+	// A changed primary address invalidates the immutable peer. Keep
+	// healthy peers publishing while waiting for the new ENI or cleanup.
+	if drain == nil && changed != nil {
+		if err := r.cloud.VerifyNodes(ctx, inv, []string{address}); err != nil {
+			return err
+		}
+		return r.removeLease(ctx, g, inv, changed)
+	}
 	if blocked != nil {
 		return blocked
 	}
@@ -432,11 +461,11 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awscli
 		return awsclient.ErrConflict
 	}
 	if !t.DeletionTimestamp.IsZero() {
-		if err := r.withdraw(ctx, l); err != nil {
+		if err := r.withdraw(ctx, l, false); err != nil {
 			return err
 		}
 		// The Gateway can disappear before this assignment is recreated.
-		return r.removeHost(ctx, l)
+		return r.removeHost(ctx, l, false)
 	}
 	g.Status.Assigned++
 	if current(&t, "HostObserved") {
