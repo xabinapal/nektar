@@ -17,7 +17,7 @@ router() {
 check_tunnels() {
     # Check return routing from both gateways to the separate client subnet.
     for inside in 169.254.100.1 169.254.100.9; do
-        docker exec nektar-client ping -c 1 -W 2 "$inside" >/dev/null
+        docker exec nektar-client ping -M do -s "$((mtu - 28))" -c 1 -W 2 "$inside" >/dev/null
     done
     # Interface-bound probes work even before the router learns the VIP.
     for dev in gre1 gre2; do
@@ -49,6 +49,11 @@ ecmp() {
     ' >/dev/null
 }
 
+if [ "$1" = up ] && ! [ "${KIND_NODES:-2}" -ge 2 ] 2>/dev/null; then
+    echo "KIND_NODES must be an integer of at least two" >&2
+    exit 1
+fi
+
 # Never adopt or tear down another checkout's cluster.
 network=$(docker network ls --filter 'name=^nektar$' --format '{{.Name}}')
 if [ -n "$network" ]; then
@@ -67,29 +72,28 @@ clients=$(docker network ls -q --filter 'name=^nektar-clients$' --filter "label=
 case "$1" in
     up)
         mkdir -p .local
-        run_kind create cluster --name nektar --config dev/kind/cluster.yaml \
+        awk -v nodes="${KIND_NODES:-2}" '{print} END {
+            for (i=2; i<nodes; i++) print "  - role: worker"
+        }' dev/kind/cluster.yaml | run_kind create cluster --name nektar --config - \
             --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
         gateway=$(docker inspect -f '{{.NetworkSettings.Networks.nektar.IPAddress}}' nektar-control-plane)
         helm upgrade --install cilium oci://quay.io/cilium/charts/cilium \
             --version 1.20.6 --namespace kube-system --values dev/cilium/values.yaml \
-            --set k8sServiceHost="$gateway" --wait --timeout 5m
+            --set k8sServiceHost="$gateway" --wait --timeout 10m
         kubectl wait --for=condition=Ready nodes --all --timeout=2m
         kubectl -n kube-system rollout status deployment/coredns --timeout=2m
         if [ -z "$clients" ]; then
             docker network create --subnet 203.0.113.0/24 --label "nektar.checkout=$PWD" nektar-clients
         fi
         sh dev/peer.sh
-        kubectl apply -f dev/cilium/bgp.yaml
         kubectl apply -f dev/scenarios/echo.yaml
         kubectl wait --for=condition=Ready pod/echo --timeout=2m
         kubectl wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}'="$vip" service/echo --timeout=1m
-        wait_for sessions 4
-        check_tunnels
-        kubectl apply -f dev/cilium/advertisement.yaml
-        wait_for ecmp
 
         # Two host-networked Controller replicas need two schedulable nodes.
-        kubectl taint node nektar-control-plane node-role.kubernetes.io/control-plane:NoSchedule-
+        if [ "${KIND_NODES:-2}" -eq 2 ]; then
+            kubectl taint node nektar-control-plane node-role.kubernetes.io/control-plane:NoSchedule-
+        fi
         platform="linux/$(docker version --format '{{.Server.Arch}}')"
         make image VERSION=dev IMAGE_PLATFORMS="$platform"
         make -C simulator image VERSION=dev IMAGE_PLATFORMS="$platform"
@@ -104,16 +108,16 @@ case "$1" in
         kubectl -n kube-system get pods -o wide
         kubectl get pod/echo service/echo -o wide
         kubectl -n nektar-system get pods,leases,nektargateways -o wide
-        kubectl get nektartunnels
+        kubectl get nektartunnels,nektaraddressleases
         router ip -br addr
-        router birdc show protocols
-        router birdc show route all
+        if router test -S /run/bird.ctl; then
+            router birdc show protocols
+            router birdc show route all
+        fi
         router ip route
         ;;
     test)
-        check_tunnels
         . ./tests/e2e/operator.sh
-        . ./dev/scenarios/ecmp.sh
         ;;
     down)
         for id in $(docker ps -q --filter 'name=^/nektar-(client|router)$' --filter "label=nektar.checkout=$PWD"); do

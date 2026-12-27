@@ -2,7 +2,7 @@ kubeProxyReplacement: true
 bgpControlPlane:
   enabled: true
 # The link-local GRE subnet alone does not trigger device discovery.
-devices: [eth0, gre1]
+devices: [eth0, nkt+]
 k8sServicePort: 6443
 routingMode: native
 autoDirectNodeRoutes: true

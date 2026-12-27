@@ -14,8 +14,6 @@ controller:
       value: local
     - name: AWS_SECRET_ACCESS_KEY
       value: local
-    - name: AWS_MAX_ATTEMPTS
-      value: "1"
 agent:
   image:
     repository: nektar-agent

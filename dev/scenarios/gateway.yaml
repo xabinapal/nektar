@@ -6,6 +6,9 @@ metadata:
 spec:
   returnCIDRs: [203.0.113.0/24]
   aws:
+    routeTables:
+      association: tgw-rtb-00000000000000002
+      propagation: [tgw-rtb-00000000000000003, tgw-rtb-00000000000000004]
     insidePool: 169.254.100.0/25
     transitGatewayID: tgw-0123456789abcdef0
     transportAttachmentID: tgw-attach-0123456789abcdef0

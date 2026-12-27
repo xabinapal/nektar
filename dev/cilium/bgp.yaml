@@ -1,11 +1,11 @@
 apiVersion: cilium.io/v2
 kind: CiliumBGPPeerConfig
 metadata:
-  name: router
+  name: NODE
 spec:
   ebgpMultihop: 2
   transport:
-    sourceInterface: gre1
+    sourceInterface: DEVICE
   timers:
     connectRetryTimeSeconds: 5
     holdTimeSeconds: 30
@@ -20,45 +20,22 @@ spec:
 apiVersion: cilium.io/v2
 kind: CiliumBGPClusterConfig
 metadata:
-  name: nektar-control-plane
+  name: NODE
 spec:
   nodeSelector:
     matchLabels:
-      kubernetes.io/hostname: nektar-control-plane
+      kubernetes.io/hostname: NODE
   bgpInstances:
     - name: gateway
       localASN: 65010
       peers:
         - name: a1
           peerASN: 64512
-          peerAddress: 169.254.100.2
+          peerAddress: FIRST
           peerConfigRef:
-            name: router
+            name: NODE
         - name: a2
           peerASN: 64512
-          peerAddress: 169.254.100.3
+          peerAddress: SECOND
           peerConfigRef:
-            name: router
----
-apiVersion: cilium.io/v2
-kind: CiliumBGPClusterConfig
-metadata:
-  name: nektar-worker
-spec:
-  nodeSelector:
-    matchLabels:
-      kubernetes.io/hostname: nektar-worker
-  bgpInstances:
-    - name: gateway
-      localASN: 65010
-      peers:
-        - name: b1
-          peerASN: 64512
-          peerAddress: 169.254.100.10
-          peerConfigRef:
-            name: router
-        - name: b2
-          peerASN: 64512
-          peerAddress: 169.254.100.11
-          peerConfigRef:
-            name: router
+            name: NODE
