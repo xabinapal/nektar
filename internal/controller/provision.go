@@ -107,7 +107,11 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		if err := r.reader.List(ctx, &list, r.agentNodes); err != nil {
 			return err
 		}
-		nodes, err = selectNodes(g, list.Items, owned, occupied)
+		services, err := r.services(ctx, g)
+		if err != nil {
+			return err
+		}
+		nodes, err = selectNodes(g, list.Items, owned, occupied, services)
 		if err != nil {
 			return err
 		}

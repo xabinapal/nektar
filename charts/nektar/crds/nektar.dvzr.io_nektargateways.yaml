@@ -200,6 +200,71 @@ spec:
                 - message: only explicit aligned IPv4 networks are allowed
                   rule: self.all(c, isCIDR(c) && cidr(c).ip().family() == 4 && cidr(c).prefixLength()
                     > 0 && cidr(c) == cidr(c).masked())
+              services:
+                description: Services opts in to publication of LoadBalancer IPv4
+                  addresses in this namespace.
+                properties:
+                  selector:
+                    description: |-
+                      A label selector is a label query over a set of resources. The result of matchLabels and
+                      matchExpressions are ANDed. An empty label selector matches all objects. A null
+                      label selector matches no objects.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                    x-kubernetes-validations:
+                    - message: provide at least one Service match label
+                      rule: has(self.matchLabels) && size(self.matchLabels) > 0
+                    - message: use In or NotIn with values, or Exists or DoesNotExist
+                        without values
+                      rule: '!has(self.matchExpressions) || self.matchExpressions.all(e,
+                        e.operator in [''In'',''NotIn''] ? has(e.values) && size(e.values)
+                        > 0 : e.operator in [''Exists'',''DoesNotExist''] && (!has(e.values)
+                        || size(e.values) == 0))'
+                required:
+                - selector
+                type: object
             required:
             - aws
             - bgp
@@ -310,6 +375,47 @@ spec:
               observedGeneration:
                 format: int64
                 type: integer
+              pendingPlacement:
+                properties:
+                  nodes:
+                    items:
+                      type: string
+                    type: array
+                  since:
+                    format: date-time
+                    type: string
+                required:
+                - nodes
+                - since
+                type: object
+              services:
+                items:
+                  properties:
+                    eligible:
+                      description: Eligible counts distinct selected nodes with usable
+                        endpoints.
+                      format: int32
+                      type: integer
+                    ipv4:
+                      items:
+                        type: string
+                      type: array
+                    name:
+                      type: string
+                    policy:
+                      type: string
+                    reason:
+                      type: string
+                  required:
+                  - eligible
+                  - name
+                  - policy
+                  - reason
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
             required:
             - assigned
             - desired

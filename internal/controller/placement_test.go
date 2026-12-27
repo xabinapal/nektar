@@ -37,7 +37,7 @@ func TestPlacement(t *testing.T) {
 	owned := make(map[types.UID]*api.NektarAddressLease)
 	selectNames := func(want int) []string {
 		t.Helper()
-		chosen, err := selectNodes(&g, nodes, owned, nil)
+		chosen, err := selectNodes(&g, nodes, owned, nil, nil)
 		if err != nil || len(chosen) != want || int(g.Status.Desired) != want {
 			t.Fatalf("wanted %d, selected %d: %v", want, len(chosen), err)
 		}
@@ -76,7 +76,7 @@ func TestPlacement(t *testing.T) {
 		t.Fatal("included a node outside the explicit selector")
 	}
 	n.Status.Conditions[0].Status = corev1.ConditionUnknown
-	if _, err := selectNodes(&g, nodes, owned, nil); err == nil {
+	if _, err := selectNodes(&g, nodes, owned, nil, nil); err == nil {
 		t.Fatal("retired an unavailable gateway")
 	}
 }
@@ -86,16 +86,16 @@ func TestOtherGatewayReservations(t *testing.T) {
 	nodes = nodes[:4]
 	g.Spec.Placement.Replicas = 2
 	occupied := map[types.UID]bool{nodes[0].UID: true, nodes[1].UID: true}
-	chosen, err := selectNodes(&g, nodes, nil, occupied)
+	chosen, err := selectNodes(&g, nodes, nil, occupied, nil)
 	if err != nil || len(chosen) != 2 || occupied[chosen[0].UID] || occupied[chosen[1].UID] {
 		t.Fatalf("did not choose the two free nodes: %v", err)
 	}
 	g.Spec.Placement.Mode = "All"
-	if _, err := selectNodes(&g, nodes, nil, occupied); err == nil {
+	if _, err := selectNodes(&g, nodes, nil, occupied, nil); err == nil {
 		t.Fatal("silently narrowed All")
 	}
 	g.Spec.Placement.Mode = "Fixed"
-	if _, err := selectNodes(&g, nodes[:3], nil, occupied); err == nil {
+	if _, err := selectNodes(&g, nodes[:3], nil, occupied, nil); err == nil {
 		t.Fatal("accepted insufficient free nodes")
 	}
 }

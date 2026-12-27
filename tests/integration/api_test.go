@@ -103,13 +103,14 @@ func testGateway(t *testing.T, c client.Client) {
 		"duplicate propagation": func(s *api.GatewaySpec) {
 			s.AWS.RouteTables = &api.RouteTables{Association: "tgw-rtb-00000000000000001", Propagation: []string{"tgw-rtb-00000000000000002", "tgw-rtb-00000000000000002"}}
 		},
-		"single subnet":     func(s *api.GatewaySpec) { s.AWS.InsidePool = "169.254.100.0/29" },
-		"empty selector":    func(s *api.GatewaySpec) { s.Placement.NodeSelector.MatchLabels = nil },
-		"single peer":       func(s *api.GatewaySpec) { s.Placement.Replicas = 1 },
-		"unknown placement": func(s *api.GatewaySpec) { s.Placement.Mode = "Random" },
-		"all plus replicas": func(s *api.GatewaySpec) { s.Placement.Mode = "All"; s.Placement.Replicas = 3 },
-		"invalid id":        func(s *api.GatewaySpec) { s.AWS.TransitGatewayID = "tgw-wrong" },
-		"reserved asn":      func(s *api.GatewaySpec) { s.BGP.LocalASN = 65535 },
+		"single subnet":          func(s *api.GatewaySpec) { s.AWS.InsidePool = "169.254.100.0/29" },
+		"empty service selector": func(s *api.GatewaySpec) { s.Services = &api.GatewayServices{} },
+		"empty selector":         func(s *api.GatewaySpec) { s.Placement.NodeSelector.MatchLabels = nil },
+		"single peer":            func(s *api.GatewaySpec) { s.Placement.Replicas = 1 },
+		"unknown placement":      func(s *api.GatewaySpec) { s.Placement.Mode = "Random" },
+		"all plus replicas":      func(s *api.GatewaySpec) { s.Placement.Mode = "All"; s.Placement.Replicas = 3 },
+		"invalid id":             func(s *api.GatewaySpec) { s.AWS.TransitGatewayID = "tgw-wrong" },
+		"reserved asn":           func(s *api.GatewaySpec) { s.BGP.LocalASN = 65535 },
 	} {
 		invalid := gateway.DeepCopy()
 		change(&invalid.Spec)
@@ -135,10 +136,22 @@ func testGateway(t *testing.T, c client.Client) {
 	if saved.Spec.Placement.Replicas != 0 || saved.Generation != 1 || saved.Status.ObservedGeneration != 1 {
 		t.Fatal("status update changed spec or generation")
 	}
+	saved.Spec.Services = &api.GatewayServices{Selector: metav1.LabelSelector{MatchLabels: map[string]string{"expose": "lab"}}}
 	saved.Spec.Placement.Replicas = 10
 	if err := c.Update(ctx, &saved); err != nil {
 		t.Fatal(err)
 	}
+	for _, expr := range []metav1.LabelSelectorRequirement{
+		{Key: "team", Operator: "In"}, {Key: "team", Operator: "NotIn"},
+		{Key: "team", Operator: "Exists", Values: []string{"invalid"}}, {Key: "team", Operator: "Other"},
+	} {
+		edit := saved.DeepCopy()
+		edit.Spec.Services.Selector.MatchExpressions = []metav1.LabelSelectorRequirement{expr}
+		if err := c.Update(ctx, edit); !apierrors.IsInvalid(err) {
+			t.Fatalf("accepted malformed expression %+v: %v", expr, err)
+		}
+	}
+	saved.Spec.Services.Selector.MatchExpressions = []metav1.LabelSelectorRequirement{{Key: "team", Operator: "In", Values: []string{"edge"}}}
 	saved.Spec.Placement.Mode, saved.Spec.Placement.Replicas = "All", 0
 	if err := c.Update(ctx, &saved); err != nil {
 		t.Fatal(err)

@@ -28,6 +28,8 @@ type GatewaySpec struct {
 	AWS       GatewayAWS `json:"aws"`
 	Placement Placement  `json:"placement"`
 	BGP       GatewayBGP `json:"bgp"`
+	// Services opts in to publication of LoadBalancer IPv4 addresses in this namespace.
+	Services *GatewayServices `json:"services,omitempty"`
 	// ReturnCIDRs lists external client networks routed over each assigned tunnel.
 	// +kubebuilder:validation:XValidation:rule="self.all(a, self.filter(b, cidr(a).containsCIDR(cidr(b))).size() == 1)",message="return networks must be disjoint"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="return networks are immutable"
@@ -97,7 +99,31 @@ type AttachmentStatus struct {
 	Propagation []string `json:"propagation,omitempty"`
 }
 
+type GatewayServices struct {
+	// +kubebuilder:validation:XValidation:rule="has(self.matchLabels) && size(self.matchLabels) > 0",message="provide at least one Service match label"
+	// +kubebuilder:validation:XValidation:rule="!has(self.matchExpressions) || self.matchExpressions.all(e, e.operator in ['In','NotIn'] ? has(e.values) && size(e.values) > 0 : e.operator in ['Exists','DoesNotExist'] && (!has(e.values) || size(e.values) == 0))",message="use In or NotIn with values, or Exists or DoesNotExist without values"
+	Selector metav1.LabelSelector `json:"selector"`
+}
+
+type ServiceStatus struct {
+	Name   string   `json:"name"`
+	Policy string   `json:"policy"`
+	IPv4   []string `json:"ipv4,omitempty"`
+	// Eligible counts distinct selected nodes with usable endpoints.
+	Eligible int32  `json:"eligible"`
+	Reason   string `json:"reason"`
+}
+
+type PendingPlacement struct {
+	Nodes []string    `json:"nodes"`
+	Since metav1.Time `json:"since"`
+}
+
 type GatewayStatus struct {
+	PendingPlacement *PendingPlacement `json:"pendingPlacement,omitempty"`
+	// +listType=map
+	// +listMapKey=name
+	Services                 []ServiceStatus    `json:"services,omitempty"`
 	Attachments              []AttachmentStatus `json:"attachments,omitempty"`
 	Desired                  int32              `json:"desired"`
 	LastAssignmentGeneration int64              `json:"lastAssignmentGeneration,omitempty"`

@@ -84,6 +84,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	before := *g.Status.DeepCopy()
 	g.Status.ObservedGeneration = g.Generation
 	g.Status.Assigned, g.Status.Observed = 0, 0
+	g.Status.Services = nil
 	err := r.sync(ctx, &g)
 	if deleting && err == nil {
 		controllerutil.RemoveFinalizer(&g, finalizer)
@@ -107,6 +108,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		condition.Reason, condition.Message = "InvalidRouteTables", err.Error()
 	case errors.Is(err, errRoutes):
 		condition.Reason, condition.Message = "InvalidReturnNetworks", err.Error()
+	case errors.Is(err, errServiceSelector):
+		condition.Reason, condition.Message = "InvalidServiceSelector", errServiceSelector.Error()
 	case errors.Is(err, errPlacement):
 		condition.Reason, condition.Message = "PlacementBlocked", errPlacement.Error()
 	default:
