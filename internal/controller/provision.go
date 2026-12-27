@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -46,6 +48,31 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	if deleting && len(owned) == 0 && len(g.Status.Attachments) == 0 {
 		return nil
 	}
+	// Withdraw revoked permissions even if inventory, placement or expansion
+	// later fails. This pass never admits a new Service or a new path.
+	var list corev1.NodeList
+	var services []service
+	if !deleting {
+		if err := r.reader.List(ctx, &list, r.agentNodes); err != nil {
+			return err
+		}
+		var err error
+		services, err = r.services(ctx, g)
+		if errors.Is(err, errServiceSelector) {
+			// A persisted invalid selector grants no publication. A list
+			// failure below says nothing about the previous selection.
+			if revoke := r.restrict(ctx, g, list.Items, owned, nil); revoke != nil {
+				return revoke
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := r.restrict(ctx, g, list.Items, owned, services); err != nil {
+		return err
+	}
+
 	inv, err := r.cloud.Inspect(ctx, g)
 	if err != nil {
 		return err
@@ -85,7 +112,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	}
 
 	if !deleting {
-		if err := r.routing(ctx, g, found); err != nil {
+		if err := r.routing(ctx, g, found, owned); err != nil {
 			return err
 		}
 	}
@@ -98,56 +125,37 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		}
 	}
 
-	var nodes []*corev1.Node
-	if !deleting {
-		if inv.ASN == int64(g.Spec.BGP.LocalASN) {
-			return fmt.Errorf("eBGP requires different ASNs")
-		}
-		var list corev1.NodeList
-		if err := r.reader.List(ctx, &list, r.agentNodes); err != nil {
-			return err
-		}
-		services, err := r.services(ctx, g)
-		if err != nil {
-			return err
-		}
-		nodes, err = selectNodes(g, list.Items, owned, occupied, services)
-		if err != nil {
-			return err
-		}
-		addresses := make([]string, len(nodes))
-		for i, n := range nodes {
-			addresses[i] = internalIP(n)
-		}
-		if err := inv.CheckRoutes(g.Spec, addresses); err != nil {
-			return fmt.Errorf("%w: %w", errRoutes, err)
-		}
-		if err := r.cloud.VerifyNodes(ctx, inv, addresses); err != nil {
-			return err
-		}
-	}
-	// Only explicit changes in intent (or Gateway deletion) retire a node.
-	// Keep the Agent label until its host removal has been acknowledged.
-	for i := range leases.Items {
-		l := &leases.Items[i]
-		if l.Spec.GatewayRef == gatewayRef(g) && !slices.ContainsFunc(nodes, func(n *corev1.Node) bool { return n.UID == l.Spec.NodeRef.UID }) {
+	if deleting {
+		for _, l := range owned {
 			return r.removeLease(ctx, g, inv, l)
 		}
-	}
-	if deleting {
 		return r.removeAttachment(ctx, g, inv, found, 0)
 	}
-
-	next, err := nextLease(g, nodes, owned, leases.Items, inv)
+	if inv.ASN == int64(g.Spec.BGP.LocalASN) {
+		return fmt.Errorf("eBGP requires different ASNs")
+	}
+	nodes, err := selectNodes(g, list.Items, owned, occupied, services)
 	if err != nil {
 		return err
 	}
+	addresses := make([]string, len(nodes))
+	for i, n := range nodes {
+		addresses[i] = internalIP(n)
+	}
+	if err := inv.CheckRoutes(g.Spec, addresses); err != nil {
+		return fmt.Errorf("%w: %w", errRoutes, err)
+	}
+	if err := r.cloud.VerifyNodes(ctx, inv, addresses); err != nil {
+		return err
+	}
+
+	retiring, need := nextStep(nodes, owned, services)
 	// Balance new peers without migrating established tunnels. Check both
 	// reserved and observed capacity, including peers we do not own.
 	free, least, target := 0, peersPerAttachment, ""
 	for i, ref := range g.Status.Attachments {
 		a := found[ref.Token]
-		if counts[ref.ID] == 0 && (next == nil || (a != nil && (a.State == "deleting" || a.State == "deleted"))) {
+		if counts[ref.ID] == 0 && (need == 0 || (a != nil && (a.State == "deleting" || a.State == "deleted"))) {
 			return r.removeAttachment(ctx, g, inv, found, i)
 		}
 		if a == nil {
@@ -165,21 +173,43 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			least, target = used, ref.ID
 		}
 	}
-	if free < len(nodes)-len(owned) {
-		return r.addAttachment(ctx, g)
-	}
+
+	// Reconcile existing reservations before asking for additional capacity.
+	var configs unstructured.UnstructuredList
+	var conflict error
 	for _, n := range nodes {
 		if l := owned[n.UID]; l != nil {
 			if l.DeletionTimestamp != nil || !controllerutil.ContainsFinalizer(l, finalizer) {
 				return awsclient.ErrConflict
 			}
-			if err := r.peer(ctx, g, inv, l, n); err != nil {
+			if err := r.peer(ctx, g, inv, l, n, services, &configs); errors.Is(err, errBGPConflict) {
+				// One conflicting Cilium object must not prevent other
+				// assignments from refreshing their Service selection.
+				conflict = err
+			} else if err != nil {
 				return err
 			}
 		}
 	}
+
+	var next *api.NektarAddressLease
+	if need > 0 {
+		next, err = nextLease(g, nodes, owned, leases.Items, inv, need)
+		if err != nil {
+			return err
+		}
+	}
+	if free < need {
+		return r.addAttachment(ctx, g)
+	}
 	if next == nil {
-		return nil
+		if conflict != nil || retiring == nil {
+			return conflict
+		}
+		if err := r.replacementReady(ctx, g, nodes, owned); err != nil {
+			return err
+		}
+		return r.removeLease(ctx, g, inv, retiring)
 	}
 	next.Spec.ConnectAttachmentID = target
 	controllerutil.AddFinalizer(next, finalizer)
@@ -190,12 +220,73 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	return errPending
 }
 
+// Keep one spare during replacement. If several Local Services are moving,
+// retire a peer only when its still eligible Services have a successor.
+// replacementReady checks the actual sessions and route counts before drain.
+func nextStep(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, services []service) (*api.NektarAddressLease, int) {
+	selected := make(map[types.UID]bool, len(nodes))
+	missing := 0
+	for _, n := range nodes {
+		selected[n.UID] = true
+		if owned[n.UID] == nil {
+			missing++
+		}
+	}
+	growth := len(nodes) - len(owned)
+	if growth == missing { // no retiring peers
+		return nil, missing
+	}
+	if growth < 0 && missing < len(nodes) {
+		if l := retirementCandidate(nodes, owned, services, selected, missing, ""); l != nil {
+			return l, 0
+		}
+	}
+	// A hash-first choice can consume the only spare without freeing a
+	// single incumbent. Prefer the first successor that unlocks a drain.
+	if missing > 1 && len(services) > 0 {
+		for i, n := range nodes {
+			if owned[n.UID] == nil && retirementCandidate(nodes, owned, services, selected, missing-1, n.UID) != nil {
+				nodes[0], nodes[i] = nodes[i], nodes[0]
+				break
+			}
+		}
+	}
+	return nil, max(1, growth+1)
+}
+
+func retirementCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, services []service, selected map[types.UID]bool, missing int, incoming types.UID) *api.NektarAddressLease {
+	// Protect Local endpoints until at least one of their new nodes is assigned.
+	protected := make(map[string]bool)
+	for _, s := range services {
+		if missing == 0 || s.Policy != "Local" {
+			continue
+		}
+		waiting := false
+		for _, n := range nodes {
+			if s.eligible(n.Name) {
+				waiting = owned[n.UID] == nil && n.UID != incoming
+				if !waiting {
+					break
+				}
+			}
+		}
+		if waiting {
+			for name := range s.local {
+				protected[name] = true
+			}
+		}
+	}
+	for id, l := range owned {
+		if !selected[id] && !protected[l.Spec.NodeRef.Name] {
+			return l
+		}
+	}
+	return nil
+}
+
 // Check the whole pool before creating a billable attachment. Commit only
 // the next reservation so concurrent Gateways race on the Kubernetes name.
-func nextLease(g *api.NektarGateway, nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, leases []api.NektarAddressLease, inv *awsclient.Inventory) (*api.NektarAddressLease, error) {
-	if len(nodes) == len(owned) {
-		return nil, nil
-	}
+func nextLease(g *api.NektarGateway, nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, leases []api.NektarAddressLease, inv *awsclient.Inventory, need int) (*api.NektarAddressLease, error) {
 	blocks, err := inv.Networks()
 	if err != nil {
 		return nil, err
@@ -215,6 +306,10 @@ func nextLease(g *api.NektarGateway, nodes []*corev1.Node, owned map[types.UID]*
 		}
 		if next == nil {
 			next = l
+		}
+		need--
+		if need == 0 {
+			break
 		}
 		blocks = append(blocks, l.Spec.InsideCIDR)
 	}
@@ -245,7 +340,7 @@ func (r *reconciler) addAttachment(ctx context.Context, g *api.NektarGateway) er
 	return errPending
 }
 
-func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awsclient.Inventory, l *api.NektarAddressLease, n *corev1.Node) error {
+func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awsclient.Inventory, l *api.NektarAddressLease, n *corev1.Node, services []service, configs *unstructured.UnstructuredList) error {
 	p, err := r.cloud.Peer(inv, g, l)
 	if err != nil {
 		return err
@@ -319,6 +414,9 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awscli
 		return awsclient.ErrConflict
 	}
 	if !t.DeletionTimestamp.IsZero() {
+		if err := r.withdraw(ctx, l); err != nil {
+			return err
+		}
 		// The Gateway can disappear before this assignment is recreated.
 		return r.removeHost(ctx, l)
 	}
@@ -326,5 +424,5 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awscli
 	if current(&t, "HostObserved") {
 		g.Status.Observed++
 	}
-	return nil
+	return r.publish(ctx, g, n, l, &t, services, configs)
 }

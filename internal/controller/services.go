@@ -116,10 +116,6 @@ func coverage(g *api.NektarGateway, services []service, candidates, chosen []*co
 			s.Reason = "PlacementPending"
 		case s.Eligible == 0:
 			s.Reason = "InsufficientPlacementCapacity"
-		case s.Eligible == 1:
-			s.Reason = "SinglePath"
-		default:
-			s.Reason = "MultiplePaths"
 		}
 		g.Status.Services = append(g.Status.Services, s.ServiceStatus)
 	}

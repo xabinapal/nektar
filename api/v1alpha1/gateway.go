@@ -110,8 +110,11 @@ type ServiceStatus struct {
 	Policy string   `json:"policy"`
 	IPv4   []string `json:"ipv4,omitempty"`
 	// Eligible counts distinct selected nodes with usable endpoints.
-	Eligible int32  `json:"eligible"`
-	Reason   string `json:"reason"`
+	Eligible int32 `json:"eligible"`
+	// ConfiguredPaths counts eligible peers with a live session and an active
+	// selector. Only an external observer can confirm VIP membership.
+	ConfiguredPaths int32  `json:"configuredPaths"`
+	Reason          string `json:"reason"`
 }
 
 type PendingPlacement struct {
@@ -119,7 +122,18 @@ type PendingPlacement struct {
 	Since metav1.Time `json:"since"`
 }
 
+type BGPStatus struct {
+	Node string `json:"node"`
+	// Each neighbor has an independent session on the same path.
+	Established   []string `json:"established,omitempty"`
+	ExpectedIPv4  int32    `json:"expectedIPv4"`
+	RoutesMatched bool     `json:"routesMatched"`
+}
+
 type GatewayStatus struct {
+	// +listType=map
+	// +listMapKey=node
+	BGP              []BGPStatus       `json:"bgp,omitempty"`
 	PendingPlacement *PendingPlacement `json:"pendingPlacement,omitempty"`
 	// +listType=map
 	// +listMapKey=name

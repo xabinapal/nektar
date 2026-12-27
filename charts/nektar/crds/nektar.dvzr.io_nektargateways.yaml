@@ -302,6 +302,31 @@ spec:
                   - token
                   type: object
                 type: array
+              bgp:
+                items:
+                  properties:
+                    established:
+                      description: Each neighbor has an independent session on the
+                        same path.
+                      items:
+                        type: string
+                      type: array
+                    expectedIPv4:
+                      format: int32
+                      type: integer
+                    node:
+                      type: string
+                    routesMatched:
+                      type: boolean
+                  required:
+                  - expectedIPv4
+                  - node
+                  - routesMatched
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - node
+                x-kubernetes-list-type: map
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current
@@ -391,6 +416,12 @@ spec:
               services:
                 items:
                   properties:
+                    configuredPaths:
+                      description: |-
+                        ConfiguredPaths counts eligible peers with a live session and an active
+                        selector. Only an external observer can confirm VIP membership.
+                      format: int32
+                      type: integer
                     eligible:
                       description: Eligible counts distinct selected nodes with usable
                         endpoints.
@@ -407,6 +438,7 @@ spec:
                     reason:
                       type: string
                   required:
+                  - configuredPaths
                   - eligible
                   - name
                   - policy

@@ -134,6 +134,10 @@ spec:
                 description: Once retirement starts it must finish, even if placement
                   changes again.
                 type: boolean
+              published:
+                description: Published requires a live withdrawal observation before
+                  BGP teardown.
+                type: boolean
               transitGatewayOuterAddress:
                 type: string
             type: object

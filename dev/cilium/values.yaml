@@ -11,3 +11,6 @@ ipam:
   mode: kubernetes
 operator:
   replicas: 1
+# The Controller checks live per-neighbor route counts during replacement and drain.
+prometheus:
+  enabled: true

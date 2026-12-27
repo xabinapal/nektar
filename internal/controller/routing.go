@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	ktypes "k8s.io/apimachinery/pkg/types"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 	"github.com/dvzrio/nektar/internal/awsclient"
@@ -21,7 +22,7 @@ func tablesMatch(ref api.AttachmentStatus, want *api.RouteTables) bool {
 
 // Only examine relationships on attachments whose tokens and identities
 // matched this Gateway. Never change the underlying VPC attachment.
-func (r *reconciler) routing(ctx context.Context, g *api.NektarGateway, found map[string]*types.TransitGatewayConnect) error {
+func (r *reconciler) routing(ctx context.Context, g *api.NektarGateway, found map[string]*types.TransitGatewayConnect, owned map[ktypes.UID]*api.NektarAddressLease) error {
 	want := g.Spec.AWS.RouteTables
 	validation := r.cloud.ValidateTables(ctx, g.Spec.AWS)
 	if validation != nil && !errors.Is(validation, awsclient.ErrRouteTables) {
@@ -41,6 +42,15 @@ func (r *reconciler) routing(ctx context.Context, g *api.NektarGateway, found ma
 		}
 		if validation == nil && stable && tablesMatch(*ref, want) {
 			continue
+		}
+		// Stop publishing through this attachment on policy drift. Other
+		// attachments keep their existing paths during repair.
+		for _, l := range owned {
+			if l.Spec.ConnectAttachmentID == ref.ID {
+				if err := r.deleteConfig(ctx, l, advertisement); err != nil && !errors.Is(err, errPending) {
+					return err
+				}
+			}
 		}
 		waiting = true
 		if stable && change == nil {

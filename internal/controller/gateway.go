@@ -31,11 +31,12 @@ import (
 const finalizer = "nektar.dvzr.io/assignments"
 
 var (
-	errRoutes    = errors.New("invalid return networks")
-	errPending   = errors.New("waiting for current Connect resources")
-	errUncertain = errors.New("waiting for confirmation of a previous create")
-	errCapacity  = errors.New("insufficient Connect peer capacity")
-	errPlacement = errors.New("cannot match the requested gateway nodes")
+	errObservation = errors.New("waiting for current IPv4 route counts from both Cilium BGP neighbors")
+	errRoutes      = errors.New("invalid return networks")
+	errPending     = errors.New("waiting for current Connect resources")
+	errUncertain   = errors.New("waiting for confirmation of a previous create")
+	errCapacity    = errors.New("insufficient Connect peer capacity")
+	errPlacement   = errors.New("cannot match the requested gateway nodes")
 )
 
 type reconciler struct {
@@ -85,6 +86,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	g.Status.ObservedGeneration = g.Generation
 	g.Status.Assigned, g.Status.Observed = 0, 0
 	g.Status.Services = nil
+	g.Status.BGP = nil
 	err := r.sync(ctx, &g)
 	if deleting && err == nil {
 		controllerutil.RemoveFinalizer(&g, finalizer)
@@ -98,8 +100,13 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	case errors.Is(err, errPending):
 		delay = time.Second
 		condition.Reason, condition.Message = "Progressing", errPending.Error()
+	case errors.Is(err, errObservation):
+		delay = 2 * time.Second
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "WaitingForRoutes", err.Error()
 	case errors.Is(err, errUncertain):
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "CreateUnconfirmed", errUncertain.Error()
+	case errors.Is(err, errBGPConflict):
+		condition.Reason, condition.Message = "BGPConflict", errBGPConflict.Error()
 	case errors.Is(err, awsclient.ErrConflict):
 		condition.Reason, condition.Message = "OwnershipConflict", awsclient.ErrConflict.Error()
 	case errors.Is(err, allocator.ErrExhausted), errors.Is(err, errCapacity):
@@ -122,6 +129,15 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		hosts.Status, hosts.Reason, hosts.Message = metav1.ConditionTrue, "TunnelsObserved", "Agents observed matching GRE links and routes"
 	}
 	meta.SetStatusCondition(&g.Status.Conditions, hosts)
+	if deleting {
+		g.Status.PendingPlacement = nil
+		meta.SetStatusCondition(&g.Status.Conditions, metav1.Condition{Type: "ServiceCoverage", ObservedGeneration: g.Generation, Status: metav1.ConditionFalse, Reason: "Draining", Message: "Withdrawing advertisements before removing peers"})
+	} else {
+		updatePublication(&g, err)
+		if err == nil && g.Status.PendingPlacement != nil {
+			delay = 2 * time.Second
+		}
+	}
 	if !reflect.DeepEqual(g.Status, before) {
 		if err := r.Status().Update(ctx, &g); err != nil {
 			return ctrl.Result{}, err
@@ -139,8 +155,49 @@ func tunnelName(l *api.NektarAddressLease) string {
 }
 
 func current(t *api.NektarTunnel, kind string) bool {
+	return observedStatus(t, kind, metav1.ConditionTrue)
+}
+
+func observedStatus(t *api.NektarTunnel, kind string, status metav1.ConditionStatus) bool {
 	s := t.Status
 	observed := meta.FindStatusCondition(s.Conditions, kind)
 	return s.NodeUID == t.Spec.NodeRef.UID && s.AssignmentGeneration == t.Spec.AssignmentGeneration &&
-		s.ObservedGeneration == t.Generation && observed != nil && observed.ObservedGeneration == t.Generation && observed.Status == metav1.ConditionTrue
+		s.ObservedGeneration == t.Generation && observed != nil && observed.ObservedGeneration == t.Generation && observed.Status == status
+}
+
+func updatePublication(g *api.NektarGateway, err error) {
+	c := metav1.Condition{Type: "ServiceCoverage", ObservedGeneration: g.Generation, Status: metav1.ConditionTrue, Reason: "MultiplePaths", Message: "Multiple configured peers per Service. Verify prefixes on the external router"}
+	for i := range g.Status.Services {
+		s := &g.Status.Services[i]
+		switch {
+		case s.Eligible == 0:
+			continue
+		case err != nil:
+			s.Reason = "Reconciling"
+		case s.ConfiguredPaths == 0:
+			s.Reason = "WaitingForBGP"
+		case s.ConfiguredPaths == 1:
+			s.Reason = "SinglePath"
+		default:
+			s.Reason = "MultiplePaths"
+		}
+	}
+	switch {
+	case err != nil:
+		c.Status, c.Reason, c.Message = metav1.ConditionUnknown, "Reconciling", "Waiting for current assignments"
+	case len(g.Status.Services) == 0:
+		c.Status, c.Reason, c.Message = metav1.ConditionFalse, "NoServices", "No matching LoadBalancer Services"
+	default:
+		worst := g.Status.Services[0]
+		for _, s := range g.Status.Services[1:] {
+			if s.ConfiguredPaths < worst.ConfiguredPaths {
+				worst = s
+			}
+		}
+		if worst.ConfiguredPaths < 2 {
+			c.Status, c.Reason = metav1.ConditionFalse, worst.Reason
+			c.Message = fmt.Sprintf("Service %s has %d configured paths. See status.services for all selected Services", worst.Name, worst.ConfiguredPaths)
+		}
+	}
+	meta.SetStatusCondition(&g.Status.Conditions, c)
 }

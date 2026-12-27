@@ -43,6 +43,8 @@ type AddressLeaseSpec struct {
 }
 
 type AddressLeaseStatus struct {
+	// Published requires a live withdrawal observation before BGP teardown.
+	Published bool `json:"published,omitempty"`
 	// Once retirement starts it must finish, even if placement changes again.
 	Draining                   bool   `json:"draining,omitempty"`
 	Creating                   bool   `json:"creating,omitempty"`

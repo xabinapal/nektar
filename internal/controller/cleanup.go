@@ -36,6 +36,9 @@ func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv 
 		}
 		return errPending
 	}
+	if err := r.withdraw(ctx, l); err != nil {
+		return err
+	}
 	if err := r.removeHost(ctx, l); err != nil {
 		return err
 	}
