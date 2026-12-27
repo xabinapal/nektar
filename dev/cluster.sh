@@ -14,7 +14,7 @@ router() {
     docker exec nektar-router "$@"
 }
 
-check_tunnels() {
+check_tunnels() (
     # Check return routing from both gateways to the separate client subnet.
     for inside in 169.254.100.1 169.254.100.9; do
         docker exec nektar-client ping -M do -s "$((mtu - 28))" -c 1 -W 2 "$inside" >/dev/null
@@ -26,7 +26,7 @@ check_tunnels() {
         printf hostname | docker exec -i nektar-router socat -t 2 - \
             "UDP4:$vip:8080,so-bindtodevice=$dev,readbytes=4" | grep -Fxq echo
     done
-}
+)
 
 wait_for() {
     attempts=0
@@ -107,7 +107,9 @@ case "$1" in
         kubectl get nodes -o wide
         kubectl -n kube-system get pods -o wide
         kubectl get pod/echo service/echo -o wide
-        kubectl -n nektar-system get pods,leases,nektargateways -o wide
+        kubectl -n nektar-system get pods,leases -o wide
+        kubectl get nektargateways -A
+        kubectl get ciliumbgpnodeconfigs,ciliumbgpadvertisements
         kubectl get nektartunnels,nektaraddressleases
         router ip -br addr
         if router test -S /run/bird.ctl; then

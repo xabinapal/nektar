@@ -11,6 +11,9 @@ allowed() {
 allowed "$agent" update nektartunnels --subresource=status
 allowed "$controller" create nektartunnels
 allowed "$controller" create nektaraddressleases
+allowed "$controller" create ciliumbgpadvertisements
+[ "$(allowed "$agent" create ciliumbgpadvertisements)" = no ]
+[ "$(allowed "$controller" update ciliumbgpnodeconfigs)" = no ]
 [ "$(allowed "$agent" get nektaraddressleases)" = no ]
 [ "$(allowed "$agent" update nektartunnels)" = no ]
 [ "$(allowed "$agent" create nektartunnels)" = no ]
@@ -82,19 +85,19 @@ start_simulator() {
 # Exercise automatic allocation and observe the default routing unchanged.
 start_simulator "$(echo "$fixture" | jq -c '.Collide=true')"
 sed '/    insidePool:/d; /    routeTables:/,/      propagation:/d' dev/scenarios/gateway.yaml | kubectl create -f -
-system wait --for=condition=HostsObserved nektargateway/lab --timeout=120s
-system get nektargateway lab -o json | jq -e '
+kubectl wait --for=condition=HostsObserved nektargateway/lab --timeout=120s
+kubectl get nektargateway lab -o json | jq -e '
     .status.attachments[0] | .association=="tgw-rtb-00000000000000001" and .propagation==[.association]' >/dev/null
 inventory | jq -e '
     .PeerCreates==2 and (.Peers|length)==3 and ([.Peers[].Inside]|unique|length)==3' >/dev/null
 if [ "$(echo "$nodes" | wc -l)" -eq 10 ]; then
     # A second audience can use the same candidates but cannot reuse a node.
-    sed 's/name: lab/name: other/; /    insidePool:/d' dev/scenarios/gateway.yaml | kubectl create -f -
-    system wait --for=condition=HostsObserved nektargateway/other --timeout=90s
+    sed 's/name: lab/name: other/; /    insidePool:/d; /  services:/,/        expose:/d' dev/scenarios/gateway.yaml | kubectl create -f -
+    kubectl wait --for=condition=HostsObserved nektargateway/other --timeout=90s
     assignments | jq -e '[.[].spec.nodeRef.uid] | unique | length==4' >/dev/null
-    system patch nektargateway other --type=merge -p '{"spec":{"placement":{"mode":"All","replicas":null}}}'
-    system wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=PlacementBlocked nektargateway/other --timeout=45s
-    system delete nektargateway other --timeout=90s
+    kubectl patch nektargateway other --type=merge -p '{"spec":{"placement":{"mode":"All","replicas":null}}}'
+    kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=PlacementBlocked nektargateway/other --timeout=45s
+    kubectl delete nektargateway other --timeout=90s
     echo "Verified distinct gateway nodes for two routing audiences"
 fi
 
@@ -128,7 +131,7 @@ released() {
 wait_for released
 if worker ip link show "$device" 2>/dev/null; then exit 1; fi
 kubectl patch nektartunnel "$name" --type=json -p '[{"op":"test","path":"/metadata/finalizers/0","value":"test.nektar.dvzr.io/hold"},{"op":"remove","path":"/metadata/finalizers/0"}]'
-system delete nektargateway lab --timeout=90s
+kubectl delete nektargateway lab --timeout=90s
 clean_hosts
 inventory | jq -e '
     [.Attachments[].ID]==["tgw-attach-fffffffffffffffff"] and
@@ -139,8 +142,8 @@ echo "Verified automatic allocation after a collision, default routing and forei
 
 start_simulator "$fixture"
 sed 's/tgw-rtb-00000000000000004/tgw-rtb-fffffffffffffffff/' dev/scenarios/gateway.yaml | kubectl create -f -
-system wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=InvalidRouteTables nektargateway/lab --timeout=45s
-system delete nektargateway lab --timeout=30s
+kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=InvalidRouteTables nektargateway/lab --timeout=45s
+kubectl delete nektargateway lab --timeout=30s
 inventory | jq -e '.AttachmentCreates == 0 and .PeerCreates == 0' >/dev/null
 
 routing_ready() {
@@ -148,7 +151,7 @@ routing_ready() {
         (.Attachments|length)==$count and all(.Attachments[];
             .Association=="tgw-rtb-00000000000000002" and
             (.Propagation|sort)==["tgw-rtb-00000000000000003","tgw-rtb-00000000000000004"])' >/dev/null &&
-    system get nektargateway lab -o json | jq -e --argjson count "$1" '
+    kubectl get nektargateway lab -o json | jq -e --argjson count "$1" '
         (.status.attachments|length)==$count and all(.status.attachments[];
             .association=="tgw-rtb-00000000000000002" and
             .propagation==["tgw-rtb-00000000000000003","tgw-rtb-00000000000000004"])' >/dev/null
@@ -160,15 +163,15 @@ first_create() {
 # Validate return networks against live outer addresses before creating anything.
 outer=$(echo "$fixture" | jq -r '.Nodes[0]')
 sed "s@203.0.113.0/24@$outer/32@;s/replicas: 2/mode: All/" dev/scenarios/gateway.yaml | kubectl create -f -
-system wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=InvalidReturnNetworks nektargateway/lab --timeout=45s
-system delete nektargateway lab --timeout=30s
+kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=InvalidReturnNetworks nektargateway/lab --timeout=45s
+kubectl delete nektargateway lab --timeout=30s
 inventory | jq -e '.AttachmentCreates == 0 and .PeerCreates == 0' >/dev/null
 
 # This pool contains one reserved /29. Reject the two-node request before
 # making any EC2 writes, then allow the unprovisioned Gateway to be deleted.
 sed 's@169.254.100.0/25@169.254.0.0/28@' dev/scenarios/gateway.yaml | kubectl create -f -
-system wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=CapacityBlocked nektargateway/lab --timeout=60s
-system delete nektargateway lab --timeout=30s
+kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=CapacityBlocked nektargateway/lab --timeout=60s
+kubectl delete nektargateway lab --timeout=30s
 inventory | jq -e '.AttachmentCreates == 0 and .PeerCreates == 0' >/dev/null
 
 # Change leaders between a committed create with a lost response and discovery.
@@ -178,7 +181,7 @@ wait_for first_create
 system delete pod "$(leader_pod "$previous")"
 wait_for changed_leader
 system rollout status deployment/nektar-controller --timeout=90s
-system wait --for=condition=HostsObserved nektargateway/lab --timeout=120s
+kubectl wait --for=condition=HostsObserved nektargateway/lab --timeout=120s
 routing_ready 1
 inventory | jq -e '
     .AttachmentCreates == 1 and .PeerCreates == 2 and
@@ -214,10 +217,10 @@ previous=$(leader)
 system delete service connect
 system delete pod "$(leader_pod "$previous")"
 wait_for changed_leader
-system wait --for=condition=AssignmentsResolved=Unknown nektargateway/lab --timeout=90s
+kubectl wait --for=condition=AssignmentsResolved=Unknown nektargateway/lab --timeout=90s
 [ "$(assignments)" = "$before" ]
 system expose pod connect --port=8080
-system wait --for=condition=HostsObserved nektargateway/lab --timeout=90s
+kubectl wait --for=condition=HostsObserved nektargateway/lab --timeout=90s
 
 system rollout restart daemonset/nektar-agent
 system rollout status daemonset/nektar-agent --timeout=90s
@@ -262,21 +265,83 @@ wait_for repaired
 expect_empty kubectl get nektartunnel stale -o jsonpath='{.status}'
 echo "Verified recovery after lost creates, failover, outage, restart and host drift"
 
+# This other allocated LoadBalancer must never enter the router's BGP table.
+kubectl patch ciliumloadbalancerippool echo --type=json -p '[{"op":"add","path":"/spec/blocks/-","value":{"cidr":"198.51.100.11/32"}}]'
+kubectl get service echo -o json | jq '
+    {apiVersion,kind,metadata:{name:"private",labels:{app:"echo"}},spec} |
+    del(.spec.clusterIP,.spec.clusterIPs)' | kubectl create -f -
+kubectl wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}'=198.51.100.11 service/private --timeout=1m
+expect_empty kubectl get ciliumbgpadvertisements -o name
+. ./tests/e2e/routing.sh
 . ./dev/scenarios/ecmp.sh
+
+# A blocked expansion must still withdraw a current host failure.
+kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":11}}}'
+kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=PlacementBlocked nektargateway/lab --timeout=45s
+worker ip route add 192.0.2.0/24 dev "$device" proto static
+kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="HostObserved")].reason}'=OwnershipConflict "nektartunnel/$name" --timeout=45s
+healthy_only() {
+    router birdc show route count | grep -q '^2 of 2 routes for 1 networks ' &&
+        router ip -j route show exact "$vip/32" | jq -e --arg failed "$inside" '
+            length==1 and .[0].gateway!=null and .[0].gateway!=$failed' >/dev/null
+}
+wait_for healthy_only
+docker exec nektar-client curl -fsS --max-time 2 "http://$vip:8080/hostname" | grep -Fxq echo
+worker ip route del 192.0.2.0/24 dev "$device"
+kubectl wait --for=condition=HostObserved "nektartunnel/$name" --timeout=45s
+echo "Verified withdrawal of only the failed host while placement is blocked"
+
+# Revoke publication while placement is blocked. The Service itself keeps
+# its original label, so Cilium cannot mask an obsolete Gateway selector.
+kubectl patch nektargateway lab --type=merge -p '{"spec":{"services":{"selector":{"matchLabels":{"expose":"other"}}}}}'
+kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=PlacementBlocked nektargateway/lab --timeout=45s
+wait_for withdrawn
+expect_empty kubectl get ciliumbgpadvertisement -o name
+[ "$(assignments)" = "$before" ]
+kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":2},"services":{"selector":{"matchLabels":{"expose":"nektar"}}}}}'
+wait_for advertised 4
+if [ "$(echo "$nodes" | wc -l)" -gt 2 ]; then
+    kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":3},"services":null}}'
+    kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=CapacityBlocked nektargateway/lab --timeout=45s
+    wait_for withdrawn
+    expect_empty kubectl get ciliumbgpadvertisement -o name
+    [ "$(assignments)" = "$before" ]
+    kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":2},"services":{"selector":{"matchLabels":{"expose":"nektar"}}}}}'
+    wait_for advertised 4
+fi
+echo "Verified withdrawal during blocked placement and recovery"
 
 # The Agent must not delete even its own link if that would destroy foreign
 # state. Hold the peer and its address lease until cleanup can be confirmed.
 peer=$(echo "$tunnel" | jq -r .spec.aws.connectPeerID)
 lease=$(kubectl get nektaraddressleases -o json | jq -er --arg id "$peer" '.items[] | select(.status.connectPeerID == $id) | .metadata.name')
+# Keep a real route on this peer after the managed selector disappears.
+# The Controller must wait for both live counts before it can delete BGP.
+instance=nektar-$(kubectl get nektaraddresslease "$lease" -o jsonpath='{.metadata.uid}')
+kubectl get ciliumbgpadvertisement "$instance" -o json | jq '
+    {apiVersion,kind,metadata:{name:"hold-route",labels:.metadata.labels},spec}' | kubectl create -f -
 kubectl delete nektaraddresslease "$lease" --wait=false
 worker ip route add 192.0.2.0/24 dev "$device" proto static
-system delete nektargateway lab --wait=false
+kubectl delete nektargateway lab --wait=false
+kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=WaitingForRoutes nektargateway/lab --timeout=60s
+kubectl wait --for=delete "ciliumbgpadvertisement/$instance" --timeout=30s
+router birdc show route all | grep -q "bgp_next_hop: $inside"
+kubectl get ciliumbgpclusterconfig "$instance" >/dev/null
+[ "$(kubectl get nektartunnel "$name" -o jsonpath='{.spec.desiredState}')" = Present ]
+kubectl delete ciliumbgpadvertisement hold-route
+# Observe withdrawal of the blocked path before allowing GRE cleanup.
+path_withdrawn() {
+    routes=$(router birdc show route all) || return 1
+    echo "$routes" | awk -v ip="$inside" '$1 == "bgp_next_hop:" && $2 == ip {exit 1}'
+}
+wait_for path_withdrawn
+worker ip link show "$device" >/dev/null
 wait_for removal_blocked
 worker ip route show proto static dev "$device" | grep -q '^192.0.2.0/24 '
 inventory | jq -e --arg id "$peer" 'any(.Peers[]; .ID == $id and .State == "available")' >/dev/null
 [ "$(kubectl get nektaraddresslease "$lease" -o jsonpath='{.status.connectPeerID}')" = "$peer" ]
 worker ip route del 192.0.2.0/24 dev "$device"
-system wait --for=delete nektargateway/lab --timeout=90s
+kubectl wait --for=delete nektargateway/lab --timeout=90s
 [ "$(kubectl get nektartunnels -o name)" = nektartunnel.nektar.dvzr.io/stale ]
 expect_empty kubectl get nektaraddressleases -o name
 inventory | jq -e '
@@ -286,7 +351,13 @@ inventory | jq -e '
 clean_hosts
 [ "$rp_filter" = "$(global_filters)" ]
 kubectl patch nektartunnel stale --type=merge -p '{"metadata":{"finalizers":[]}}'
+wait_for withdrawn
+wait_for sessions 0
+stop_bgp
+expect_empty kubectl get ciliumbgpclusterconfigs,ciliumbgppeerconfigs,ciliumbgpadvertisements,ciliumbgpnodeconfigs -o name
 kubectl delete nektartunnel stale
+kubectl delete service private
+kubectl patch ciliumloadbalancerippool echo --type=json -p '[{"op":"remove","path":"/spec/blocks/1"}]'
 echo "Verified ownership-safe teardown with no duplicate creates"
 
 if [ "$(echo "$nodes" | wc -l)" -eq 10 ]; then

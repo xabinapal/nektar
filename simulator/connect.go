@@ -27,6 +27,7 @@ type attachment struct {
 	Tags        []tag    `xml:"tagSet>item"`
 	Association string   `xml:"-"`
 	Propagation []string `xml:"-"`
+	Disabling   string   `xml:"-" json:",omitempty"`
 }
 
 type neighbor struct {

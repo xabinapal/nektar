@@ -1,49 +1,79 @@
 # Sourced by tests/e2e/operator.sh. Build the external half of GRE and BGP
 # from simulator inventory, independently of the Agent's observations.
-start_bgp() {
+# Index by inside subnet so additions never renumber live BIRD sessions.
+sync_bgp() {
+    peers=$(inventory | jq -c '[.Peers[] | select(.State=="available")] | sort_by(.Inside)') || return 1
+    [ "$peers" != "${active_peers:-}" ] || return 0
+    # Remove retired links before their subnet or outer endpoint is reused.
+    if [ -n "${active_peers:-}" ]; then
+        echo "$active_peers" | jq -r --argjson current "$peers" '
+            .[] | select(.ID | IN($current[].ID) | not) | .Neighbors[0].Local' |
+        while read -r neighbor; do
+            router ip link del "gre$((${neighbor##*.} / 8 + 1))"
+        done
+    fi
     docker cp dev/bird.conf nektar-router:/etc/bird.conf
-    inventory | jq -r '.Peers | sort_by(.Inside) | to_entries[] |
-        [.key + 1, .value.Router, .value.Outer, .value.Neighbors[0].Local, .value.Neighbors[].Remote] | @tsv' |
-    while read -r i local_ip remote_ip neighbor first second; do
-        router ip tunnel add "gre$i" mode gre local "$local_ip" remote "$remote_ip"
-        router ip addr add "$first/29" dev "gre$i"
-        router ip addr add "$second/29" dev "gre$i"
-        router ip link set "gre$i" up
+    echo "$peers" | jq -r '.[] |
+        [.Router,.Outer,.Neighbors[0].Local,.Neighbors[].Remote] | @tsv' |
+    while read -r local_ip remote_ip neighbor first second; do
+        i=$((${neighbor##*.} / 8 + 1))
+        if ! router ip link show "gre$i" >/dev/null 2>&1; then
+            router ip tunnel add "gre$i" mode gre local "$local_ip" remote "$remote_ip"
+            router ip addr add "$first/29" dev "gre$i"
+            router ip addr add "$second/29" dev "gre$i"
+            router ip link set "gre$i" up
+        fi
         for ip in "$first" "$second"; do
             router sh -ec 'echo "$1" >> /etc/bird.conf' sh \
                 "protocol bgp peer${i}_${ip##*.} from cilium { source address $ip; neighbor $neighbor; }"
         done
     done
+    if [ -n "${active_peers:-}" ]; then
+        router bird -p && router birdc configure
+    fi
+    active_peers=$peers
+}
+
+start_bgp() {
+    active_peers=
+    sync_bgp
+    if [ "${1:-}" = initial ]; then
+        check_tunnels
+        # The first peer has never established its second session.
+        router sed -i '/protocol bgp peer1_3 /s/{/{ disabled;/' /etc/bird.conf
+    fi
     router bird -p
     router bird
-    bgp apply
-    wait_for sessions "$(($1 * 2))"
 }
 
 stop_bgp() {
-    kubectl delete -f dev/cilium/advertisement.yaml
-    wait_for withdrawn
-    sessions "$(($1 * 2))"
-    bgp delete
-    wait_for sessions 0
     router birdc down
-    for i in $(seq 1 "$1"); do router ip link del "gre$i"; done
-}
-
-# Publication is a lab fixture. The operator owns no Cilium resources.
-bgp() {
-    kubectl get nektartunnels -o json | jq -r '
-        .items[] | select(.metadata.name != "stale") |
-        [.spec.nodeRef.name, .status.interface, .spec.gre.remoteAddresses[]] | @tsv' |
-    while read -r node device first second; do
-        sed -e "s/NODE/$node/g" -e "s/DEVICE/$device/" -e "s/FIRST/$first/" -e "s/SECOND/$second/" \
-            dev/cilium/bgp.yaml | kubectl "$1" -f -
+    for dev in $(router ip -j link | jq -r '.[].ifname | select(test("^gre[1-9][0-9]*$"))'); do
+        router ip link del "$dev"
     done
+    active_peers=
 }
 
-start_bgp 2
-check_tunnels
-kubectl apply -f dev/cilium/advertisement.yaml
+# The Gateway reports distinct peers and individual neighbor addresses.
+coverage() {
+    kubectl get nektargateway lab -o json | jq -e --argjson paths "$1" --argjson sessions "$2" '
+        .status.observedGeneration == .metadata.generation and
+        (.status.services | length == 1) and .status.services[0].name == "echo" and
+        .status.services[0].configuredPaths == $paths and
+        ([.status.bgp[]?.established[]?] | length == $sessions)
+    ' >/dev/null
+}
+
+start_bgp initial
+wait_for sessions 3
+wait_for coverage 1 3
+initial_routes() {
+    router birdc show route count | grep -q '^2 of 2 routes for 1 networks '
+}
+wait_for initial_routes
+# Persist the enabled session across routing-table reconfiguration.
+router sed -i '/protocol bgp peer1_3 /s/ disabled;//' /etc/bird.conf
+router birdc configure
 
 # Check the full BGP table before BIRD's kernel export filter can hide a leak.
 advertised() {
@@ -103,29 +133,41 @@ traffic() (
 )
 
 wait_for advertised 4
+wait_for coverage 2 4
+isolation 2
+wait_for advertised 4
 traffic 2
 
 trap 'router birdc enable peer1_2; router birdc enable peer1_3' EXIT
 router birdc disable peer1_2
 wait_for advertised 3
+wait_for coverage 2 3
 traffic 2
 router birdc disable peer1_3
 wait_for advertised 2
+wait_for coverage 1 2
 traffic 1
 router birdc enable peer1_2
 router birdc enable peer1_3
 trap - EXIT
 wait_for advertised 4
 
+# A foreign object at the expected name must never be adopted or deleted.
+ad=$(kubectl get ciliumbgpadvertisement -o jsonpath='{.items[0].metadata.name}')
 # The Service keeps its allocated VIP when it loses the advertisement label.
 trap 'kubectl label service echo expose=nektar --overwrite' EXIT
 kubectl label service echo expose-
 wait_for withdrawn
 sessions 4
 [ "$(kubectl get service echo -o jsonpath='{.status.loadBalancer.ingress[0].ip}')" = "$vip" ]
+kubectl wait --for=delete ciliumbgpadvertisement --all --timeout=60s
+jq -cn --arg name "$ad" '{apiVersion:"cilium.io/v2",kind:"CiliumBGPAdvertisement",
+    metadata:{name:$name},spec:{advertisements:[]}}' | kubectl create -f -
 kubectl label service echo expose=nektar
 trap - EXIT
+kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=BGPConflict nektargateway/lab --timeout=60s
+kubectl get "ciliumbgpadvertisement/$ad" -o json | jq -e '
+    .spec.advertisements == [] and .metadata.ownerReferences == null' >/dev/null
+kubectl delete "ciliumbgpadvertisement/$ad"
 wait_for advertised 4
 traffic 2
-
-stop_bgp 2

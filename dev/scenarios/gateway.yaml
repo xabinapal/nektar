@@ -2,8 +2,12 @@ apiVersion: nektar.dvzr.io/v1alpha1
 kind: NektarGateway
 metadata:
   name: lab
-  namespace: nektar-system
+  namespace: default
 spec:
+  services:
+    selector:
+      matchLabels:
+        expose: nektar
   returnCIDRs: [203.0.113.0/24]
   aws:
     routeTables:

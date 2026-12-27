@@ -47,6 +47,9 @@ func (s *serverState) routing(action string, q url.Values) (string, string) {
 		for _, t := range a.Propagation {
 			items += "<item>" + element("transitGatewayRouteTableId", t) + "<state>enabled</state></item>"
 		}
+		if a.Disabling != "" {
+			items += "<item>" + element("transitGatewayRouteTableId", a.Disabling) + "<state>disabling</state></item>"
+		}
 		return "<transitGatewayAttachmentPropagations>" + items + "</transitGatewayAttachmentPropagations>", ""
 	}
 	table := q.Get("TransitGatewayRouteTableId")
@@ -69,6 +72,11 @@ func (s *serverState) routing(action string, q url.Values) (string, string) {
 			a.Propagation = append(a.Propagation, table)
 		}
 	case "DisableTransitGatewayRouteTablePropagation":
+		// The lab can hold a transition until it observes withdrawal.
+		a.Disabling = ""
+		if q.Get("Hold") == "true" {
+			a.Disabling = table
+		}
 		a.Propagation = slices.DeleteFunc(a.Propagation, func(t string) bool { return t == table })
 	default:
 		return "", "InvalidAction"
