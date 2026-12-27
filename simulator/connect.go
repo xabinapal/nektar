@@ -55,6 +55,8 @@ type serverState struct {
 	Attachments                    []attachment
 	Peers                          []peer
 	AttachmentCreates, PeerCreates int
+	Requests                       map[string]int
+	failAction, failCode           string
 }
 
 // The router fixture reads inventory independently of Kubernetes. EC2
@@ -69,13 +71,37 @@ func (s *serverState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/xml")
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-	if r.Method != http.MethodPost || r.ParseForm() != nil || r.PostForm.Get("Version") != "2016-11-15" {
+	if r.Method != http.MethodPost || r.ParseForm() != nil {
 		queryError(w, "InvalidParameterValue")
 		return
 	}
 	s.Lock()
 	defer s.Unlock()
 	action := r.PostForm.Get("Action")
+	// Hold a single API failure across retries without restarting the fixture.
+	if r.URL.Path == "/fault" {
+		code := r.PostForm.Get("Code")
+		switch code {
+		case "", "UnauthorizedOperation", "RequestLimitExceeded", "TransitGatewayConnectPeerLimitExceeded", "TransitGatewayAttachmentLimitExceeded":
+			s.failAction, s.failCode = action, code
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			queryError(w, "InvalidParameterValue")
+		}
+		return
+	}
+	if action == "" || r.PostForm.Get("Version") != "2016-11-15" {
+		queryError(w, "InvalidParameterValue")
+		return
+	}
+	if s.Requests == nil {
+		s.Requests = make(map[string]int)
+	}
+	s.Requests[action]++
+	if action == s.failAction && s.failCode != "" {
+		queryError(w, s.failCode)
+		return
+	}
 	body, code := s.query(action, r.PostForm)
 	if code != "" {
 		queryError(w, code)

@@ -2,8 +2,10 @@ package main
 
 import (
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -125,5 +127,35 @@ func TestConnectAPI(t *testing.T) {
 		if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "InvalidTransitGatewayAttachmentID.NotFound" {
 			t.Fatalf("missing attachment: %v", err)
 		}
+	}
+}
+
+func TestFaultRecovery(t *testing.T) {
+	state := &serverState{}
+	server := httptest.NewServer(state)
+	defer server.Close()
+	client := ec2.New(ec2.Options{BaseEndpoint: aws.String(server.URL), Region: "eu-west-1", Credentials: aws.AnonymousCredentials{}, Retryer: aws.NopRetryer{}})
+	const action = "DescribeTransitGateways"
+	for _, code := range []string{"RequestLimitExceeded", "UnauthorizedOperation", ""} {
+		res, err := http.PostForm(server.URL+"/fault", url.Values{"Action": {action}, "Code": {code}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNoContent {
+			t.Fatal(res.Status)
+		}
+		for range 2 {
+			_, err = client.DescribeTransitGateways(t.Context(), &ec2.DescribeTransitGatewaysInput{TransitGatewayIds: []string{gatewayID}})
+			var apiErr smithy.APIError
+			if code == "" && err != nil || code != "" && (!errors.As(err, &apiErr) || apiErr.ErrorCode() != code) {
+				t.Fatalf("wanted %q, got %v", code, err)
+			}
+		}
+	}
+	state.Lock()
+	defer state.Unlock()
+	if state.Requests[action] != 6 {
+		t.Fatal(state.Requests)
 	}
 }
