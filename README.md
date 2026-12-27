@@ -236,4 +236,10 @@ Keep the current CRDs installed. Run `go test ./internal/controller
 -bench BenchmarkLocalPlacement -benchmem` to measure endpoint processing
 and placement at 10, 100 and 1,000 Services.
 
+## Local AWS acceptance
+
+Run `make acceptance-check` for offline validation. See the
+[AWS acceptance guide](tests/acceptance/) before starting a billable
+kubeadm or EKS run.
+
 [Apache License 2.0](LICENSE)
