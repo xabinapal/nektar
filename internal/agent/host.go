@@ -1,52 +1,35 @@
 package agent
 
 import (
-	"net"
-	"slices"
-	"syscall"
-
-	"github.com/vishvananda/netlink"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/netip"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 )
 
-// Match the tunnel tuple, never an interface name supplied by the user.
-// No matching link is a valid observation, distinct from a failed dump.
-func observe(spec api.TunnelSpec) (api.TunnelStatus, error) {
-	var empty api.TunnelStatus
-	links, err := netlink.LinkList()
-	if err != nil {
-		return empty, err
+var errConflict = errors.New("network object has conflicting ownership or identity")
+
+// The name fits IFNAMSIZ. Always verify the full alias and endpoints too.
+func identity(s api.TunnelSpec) (string, string) {
+	alias := fmt.Sprintf("nektar:%s:%s:%d:%s", s.GatewayRef.UID, s.NodeRef.UID, s.AssignmentGeneration, s.AWS.ConnectPeerID)
+	digest := sha256.Sum256([]byte(alias))
+	return fmt.Sprintf("nkt%x", digest[:6]), alias
+}
+
+func networks(s api.TunnelSpec) ([]netip.Prefix, error) {
+	inside, err := netip.ParsePrefix(s.GRE.InsideCIDR)
+	if err != nil || !inside.Addr().Is4() || !inside.Addr().IsLinkLocalUnicast() || inside.Bits() != 29 || inside.Masked() != inside || inside.Addr().Next().String() != s.GRE.LocalAddress {
+		return nil, fmt.Errorf("invalid inside network")
 	}
-	for _, link := range links {
-		gre, ok := link.(*netlink.Gretun)
-		if !ok || gre.MTU <= 0 || gre.MTU > 65535 || gre.Flags&net.FlagUp == 0 || gre.IKey != 0 || gre.OKey != 0 ||
-			gre.Local.String() != spec.AWS.ApplianceOuterAddress || gre.Remote.String() != spec.AWS.TransitGatewayOuterAddress {
-			continue
-		}
-		addresses, err := netlink.AddrList(gre, syscall.AF_INET)
-		if err != nil {
-			return empty, err
-		}
-		if !slices.ContainsFunc(addresses, func(addr netlink.Addr) bool {
-			return addr.IPNet.String() == spec.GRE.LocalAddress+"/29" && addr.IP.Mask(addr.Mask).String()+"/29" == spec.GRE.InsideCIDR
-		}) {
-			continue
-		}
-		routes, err := netlink.RouteList(gre, syscall.AF_INET)
-		if err != nil {
-			return empty, err
-		}
-		status := api.TunnelStatus{Interface: gre.Name, MTU: int32(gre.MTU)}
-		for _, route := range routes {
-			if route.Dst != nil && route.LinkIndex == gre.Index && route.Dst.String() != spec.GRE.InsideCIDR {
-				status.Routes = append(status.Routes, route.Dst.String())
-			}
-		}
-		slices.Sort(status.Routes)
-		// Keep the diagnostic sample bounded even on a busy router.
-		status.Routes = status.Routes[:min(len(status.Routes), 16)]
-		return status, nil
+	local, err := netip.ParseAddr(s.AWS.ApplianceOuterAddress)
+	if err != nil || !local.Is4() || !local.IsGlobalUnicast() {
+		return nil, fmt.Errorf("invalid local address")
 	}
-	return empty, nil
+	remote, err := netip.ParseAddr(s.AWS.TransitGatewayOuterAddress)
+	if err != nil || !remote.Is4() || !remote.IsGlobalUnicast() || local == remote {
+		return nil, fmt.Errorf("invalid remote address")
+	}
+	return s.ReturnCIDRs.Prefixes(inside, netip.PrefixFrom(local, 32), netip.PrefixFrom(remote, 32))
 }

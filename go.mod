@@ -10,6 +10,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ec2 v1.358.0
 	github.com/aws/smithy-go v1.32.0
 	github.com/vishvananda/netlink v1.3.1
+	golang.org/x/sys v0.50.0
 	k8s.io/api v0.36.8
 	k8s.io/apimachinery v0.36.8
 	k8s.io/client-go v0.36.8
@@ -64,7 +65,6 @@ require (
 	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.34.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/telemetry v0.0.0-20261116191925-e77a43154acb // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

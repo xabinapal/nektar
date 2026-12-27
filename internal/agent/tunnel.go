@@ -1,8 +1,9 @@
-// Package agent records node-local observations without changing the host.
+// Package agent reconciles the GRE link and scoped routes of each local assignment.
 package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -16,6 +17,9 @@ import (
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 )
+
+var errReversePath = errors.New("strict rp_filter conflicts with the observed reverse route on the GRE interface")
+var errConverging = errors.New("waiting for GRE configuration")
 
 type reconciler struct {
 	client.Client
@@ -32,10 +36,13 @@ func Setup(mgr ctrl.Manager, node string) error {
 
 func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var t api.NektarTunnel
-	if err := r.Get(ctx, req.NamespacedName, &t); err != nil {
+	if err := r.reader.Get(ctx, req.NamespacedName, &t); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if t.Spec.NodeRef.Name != r.node || !t.DeletionTimestamp.IsZero() {
+	// Deletion can advance generation. Reconfirm an explicit removal,
+	// but never provision a terminating assignment.
+	if t.Spec.NodeRef.Name != r.node || !slices.Contains(t.Finalizers, "nektar.dvzr.io/assignments") ||
+		(!t.DeletionTimestamp.IsZero() && t.Spec.DesiredState != "Absent") {
 		return ctrl.Result{}, nil
 	}
 	var node corev1.Node
@@ -46,18 +53,29 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 
-	status, err := observe(t.Spec)
+	status, err := apply(t.Spec)
+	if errors.Is(err, errConverging) {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
 	status.NodeUID = node.UID
 	status.ObservedGeneration = t.Generation
 	status.AssignmentGeneration = t.Spec.AssignmentGeneration
 	status.Conditions = slices.Clone(t.Status.Conditions)
 	condition := metav1.Condition{Type: "HostObserved", ObservedGeneration: t.Generation,
-		Status: metav1.ConditionTrue, Reason: "LinkMatched", Message: "Observed the GRE endpoints and inside address"}
+		Status: metav1.ConditionTrue, Reason: "Configured", Message: "GRE and scoped routes configured"}
+	if t.Spec.DesiredState == "Absent" {
+		meta.RemoveStatusCondition(&status.Conditions, "HostObserved")
+		condition.Type, condition.Reason, condition.Message = "HostStateRemoved", "Removed", "Owned host state removed"
+	}
 	if err != nil {
-		ctrl.LoggerFrom(ctx).Error(err, "Cannot inspect host")
-		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "InspectionFailed", "Cannot read host networking"
-	} else if status.Interface == "" {
-		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "LinkMissing", "No matching active GRE link and inside address"
+		ctrl.LoggerFrom(ctx).Error(err, "Cannot reconcile tunnel")
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "HostUnavailable", "Cannot reconcile host networking"
+		if errors.Is(err, errReversePath) {
+			condition.Reason, condition.Message = "ReversePathConflict", errReversePath.Error()
+		}
+		if errors.Is(err, errConflict) {
+			condition.Reason, condition.Message = "OwnershipConflict", errConflict.Error()
+		}
 	}
 	meta.SetStatusCondition(&status.Conditions, condition)
 	if !reflect.DeepEqual(t.Status, status) {

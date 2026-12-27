@@ -1,4 +1,4 @@
-// Command agent observes the local host for assigned tunnels.
+// Command agent reconciles the local host for assigned tunnels.
 package main
 
 import (

@@ -265,6 +265,10 @@ spec:
                 items:
                   type: string
                 type: array
+              rpFilter:
+                description: RPFilter reports the effective IPv4 reverse-path filter
+                  on the GRE device.
+                type: string
             type: object
         required:
         - spec
