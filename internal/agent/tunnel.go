@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"time"
@@ -54,9 +56,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	status, err := apply(t.Spec)
-	if errors.Is(err, errConverging) {
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	}
+	delay := 10 * time.Second
 	status.NodeUID = node.UID
 	status.ObservedGeneration = t.Generation
 	status.AssignmentGeneration = t.Spec.AssignmentGeneration
@@ -67,7 +67,10 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		meta.RemoveStatusCondition(&status.Conditions, "HostObserved")
 		condition.Type, condition.Reason, condition.Message = "HostStateRemoved", "Removed", "Owned host state removed"
 	}
-	if err != nil {
+	if errors.Is(err, errConverging) {
+		delay = time.Second
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "Configuring", errConverging.Error()
+	} else if err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "Cannot reconcile tunnel")
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "HostUnavailable", "Cannot reconcile host networking"
 		if errors.Is(err, errReversePath) {
@@ -78,6 +81,18 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 	meta.SetStatusCondition(&status.Conditions, condition)
+	if t.Spec.DesiredState == "Absent" {
+		meta.RemoveStatusCondition(&status.Conditions, "CiliumAttached")
+	} else {
+		attached := metav1.Condition{Type: "CiliumAttached", ObservedGeneration: t.Generation,
+			Status: metav1.ConditionFalse, Reason: "DeviceNotAttached", Message: "Waiting for Cilium ingress and egress links"}
+		if err == nil && attachedDevice("/run/cilium-devices", status.Interface) {
+			attached.Status, attached.Reason, attached.Message = metav1.ConditionTrue, "LinksObserved", "Observed both Cilium device link pins"
+		} else if err == nil {
+			delay = 2 * time.Second
+		}
+		meta.SetStatusCondition(&status.Conditions, attached)
+	}
 	if !reflect.DeepEqual(t.Status, status) {
 		t.Status = status
 		// Update carries resourceVersion so a changed assignment invalidates this observation.
@@ -85,5 +100,19 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, err
 		}
 	}
-	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: delay}, nil
+}
+
+// Observe the native TCX device pins without opening any program or map.
+// The external traffic test separately verifies Service translation.
+func attachedDevice(root, device string) bool {
+	if device == "" {
+		return false
+	}
+	for _, name := range []string{"cil_from_netdev", "cil_to_netdev"} {
+		if _, err := os.Stat(filepath.Join(root, device, "links", name)); err != nil {
+			return false
+		}
+	}
+	return true
 }

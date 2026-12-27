@@ -23,10 +23,19 @@ spec:
       {{- with .Values.agent.tolerations }}
       tolerations: {{ toYaml . | nindent 8 }}
       {{- end }}
+      volumes:
+        - name: cilium-devices
+          hostPath:
+            path: /sys/fs/bpf/cilium/devices
+            type: Directory
       containers:
         - name: agent
           image: "{{ .Values.agent.image.repository }}:{{ default .Chart.AppVersion .Values.agent.image.tag }}"
           {{- include "nektar.container" (dict "Values" .Values "agent" true) | nindent 10 }}
+          volumeMounts:
+            - name: cilium-devices
+              mountPath: /run/cilium-devices
+              readOnly: true
           env:
             - name: NODE_NAME
               valueFrom:
