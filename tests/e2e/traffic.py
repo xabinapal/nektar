@@ -1,0 +1,130 @@
+"""Run inside the external client. Measure new flows separately from TCP reuse."""
+
+import concurrent.futures
+import errno
+import http.client
+import os
+import socket
+import sys
+import time
+
+vip, mode = sys.argv[1:]
+target = (vip, 8080)
+
+
+def echo(size, until):
+    conn = http.client.HTTPConnection(*target, timeout=3)
+    payload = b"x" * size
+    path = "/echo?msg=" + payload.decode()
+    samples = []
+    while time.monotonic() < until:
+        start = time.monotonic()
+        conn.request("GET", path)
+        if conn.getresponse().read() != payload:
+            raise AssertionError("incorrect echo")
+        samples.append(time.monotonic() - start)
+    conn.close()
+    return samples
+
+
+if mode == "bench":
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        for flows, size in [(1, 64), (1, 16384), (4, 16384), (16, 16384)]:
+            start = time.monotonic()
+            jobs = [pool.submit(echo, size, start + 3) for _ in range(flows)]
+            times = sorted(t for job in jobs for t in job.result())
+            rate = len(times) / (time.monotonic() - start)
+            print(f"{flows} TCP x {size} bytes: {rate:.0f} requests/s, "
+                  f"{rate * size * 8 / 1e6:.2f} Mbit/s response payload, "
+                  f"p95 {times[int(0.95 * len(times))] * 1000:.2f}ms", flush=True)
+    sys.exit(0)
+
+
+def denied(kind, address):
+    protocol = socket.SOCK_DGRAM if kind == "udp" else socket.SOCK_STREAM
+    with socket.socket(socket.AF_INET, protocol) as sock:
+        sock.settimeout(1)
+        # A local setup failure is never proof of routing isolation.
+        sock.bind(address)
+        try:
+            sock.connect(target)
+            if kind == "udp":
+                sock.send(b"hostname")
+                sock.recv(256)
+        except TimeoutError:
+            return
+        except OSError as err:
+            if err.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH):
+                return
+            raise
+        raise AssertionError((address, kind, "reachable"))
+
+
+def monitor(kind, source):
+    address = (f"203.0.113.{source}", 0)
+    if source < 13:
+        attempts = 0
+        while mode == "check" or not os.path.exists("/tmp/stop"):
+            denied(kind, address)
+            if mode == "check":
+                return True
+            attempts += 1
+            time.sleep(0.5)
+        print(f"{kind} via {source}: {attempts} denied probes", flush=True)
+        return attempts > 0
+
+    conn = http.client.HTTPConnection(*target, timeout=1, source_address=address)
+    ok = failed = connects = consecutive = 0
+    last = time.monotonic()
+    longest = 0
+    while (ok < 10 if mode == "check" else not os.path.exists("/tmp/stop")):
+        try:
+            if kind == "udp":
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.settimeout(1)
+                    sock.bind(address)
+                    sock.connect(target)
+                    sock.send(b"hostname")
+                    data = sock.recv(256)
+            else:
+                if kind == "tcp":
+                    conn.close()
+                if conn.sock is None:
+                    conn.connect()
+                    connects += 1
+                    if kind == "persistent":
+                        consecutive = 0
+                conn.request("GET", "/hostname")
+                data = conn.getresponse().read()
+            if data.strip() != b"echo":
+                raise AssertionError((source, kind, data))
+            ok += 1
+            consecutive += 1
+            now = time.monotonic()
+            longest = max(longest, now - last)
+            last = now
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            if mode == "check":
+                raise
+            failed += 1
+            consecutive = 0
+        time.sleep(0.1)
+    conn.close()
+    longest = max(longest, time.monotonic() - last)
+    if mode == "check":
+        return consecutive >= 10
+    print(f"{kind} via {source}: {ok} replies, {failed} errors, "
+          f"{connects} TCP opens, longest gap {longest:.3f}s", flush=True)
+    if mode == "steady":
+        return failed == 0 and ok >= 10 and (kind != "persistent" or connects == 1)
+    return consecutive >= 10 and longest < 45
+
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
+    jobs = [pool.submit(monitor, kind, source)
+            for source in (11, 12, 13, 14)
+            for kind in ("tcp", "udp")]
+    jobs.append(pool.submit(monitor, "persistent", 14))
+    if not all(job.result() for job in jobs):
+        sys.exit("Traffic did not meet the recovery criteria")

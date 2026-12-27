@@ -14,11 +14,24 @@ router() {
     docker exec nektar-router "$@"
 }
 
-check_tunnels() (
-    # Check return routing from both gateways to the separate client subnet.
-    for inside in 169.254.100.1 169.254.100.9; do
+check_mtu() (
+    tunnels=$(kubectl get nektartunnels -o json)
+    probes=$(echo "$tunnels" | jq -er --argjson count "$1" '
+        [.items[] | select(.metadata.name != "stale" and .status.mtu > 0)] |
+        select(length==$count)[] | [.spec.gre.localAddress,.status.mtu] | @tsv')
+    while read -r inside mtu; do
         docker exec nektar-client ping -M do -s "$((mtu - 28))" -c 1 -W 2 "$inside" >/dev/null
-    done
+        # Probe through any cached PMTU so a repeat run still gets the router's ICMP.
+        reply=$(docker exec nektar-client ping -M probe -s "$((mtu - 27))" -c 1 -W 2 "$inside" 2>&1 || true)
+        echo "$reply" | grep -Fq "Frag needed and DF set (mtu = $mtu)"
+        echo "Verified DF boundary at $mtu bytes via $inside"
+    done <<EOF
+$probes
+EOF
+)
+
+check_tunnels() (
+    check_mtu 2
     # Interface-bound probes work even before the router learns the VIP.
     for dev in gre1 gre2; do
         router curl -fsS --interface "if!$dev" --max-time 3 --retry 4 --retry-all-errors \
@@ -32,7 +45,7 @@ wait_for() {
     attempts=0
     until "$@"; do
         attempts=$((attempts + 1))
-        [ "$attempts" -lt 60 ] || { echo "Timed out waiting for $*" >&2; exit 1; }
+        [ "$attempts" -lt "${attempt_limit:-60}" ] || { echo "Timed out waiting for $*" >&2; exit 1; }
         sleep 1
     done
 }
@@ -118,7 +131,7 @@ case "$1" in
         fi
         router ip route
         ;;
-    test)
+    test|reliability)
         . ./tests/e2e/operator.sh
         ;;
     down)

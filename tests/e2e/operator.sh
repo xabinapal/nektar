@@ -19,6 +19,10 @@ allowed "$controller" create ciliumbgpadvertisements
 [ "$(allowed "$agent" create nektartunnels)" = no ]
 [ "$(allowed "$agent" get nektargateways)" = no ]
 [ "$(allowed "$agent" get secrets)" = no ]
+[ "$(allowed "$agent" patch nodes)" = no ]
+[ "$(allowed "$agent" patch services)" = no ]
+[ "$(allowed "$agent" patch nektaraddressleases)" = no ]
+[ "$(allowed "$controller" get secrets)" = no ]
 [ "$(allowed "$controller" update nektartunnels --subresource=status)" = no ]
 
 inventory() {
@@ -67,7 +71,7 @@ clean_hosts() {
     done
 }
 
-nodes=$(kubectl get nodes -o json | jq -r '.items[].metadata.name')
+nodes=$(kubectl get nodes -o json | jq -er '.items[].metadata.name')
 clean_hosts
 global_filters() {
     for node in $nodes; do docker exec "$node" cat /proc/sys/net/ipv4/conf/all/rp_filter; done
@@ -80,6 +84,12 @@ start_simulator() {
         --restart=Never --port=8080 --expose --env="NEKTAR_FIXTURE=$1"
     system wait --for=condition=Ready pod/connect --timeout=45s
 }
+
+if [ "$1" = reliability ]; then
+    . ./tests/e2e/routing.sh
+    . ./tests/e2e/reliability.sh
+    exit
+fi
 
 # One foreign peer wins the first /29 between discovery and creation.
 # Exercise automatic allocation and observe the default routing unchanged.

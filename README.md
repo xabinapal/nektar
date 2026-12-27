@@ -66,6 +66,61 @@ Allow enough peer slots and subnets, verify the new routes and traffic, then
 narrow the selector and reduce replicas together. Wait for old Tunnels to
 disappear before removing the Agent label.
 
+Size the client path for GRE. In the Kind lab, a 1,500-byte underlay
+carries 1,476-byte IPv4 packets through GRE. A fresh client advertising
+MSS 1,460 can stall on a large reply from a remote backend. The lab router
+clamps TCP MSS on SYNs entering GRE to the path MTU (MSS 1,436 here).
+Verify the effective MTU, ICMP feedback and large responses on your own
+network. Nektar does not change host firewall rules.
+
+For Cilium upgrades, replace the Cilium Pod on one gateway node at a time.
+Pod readiness can precede route recovery. Verify both BGP sessions on the
+upgraded gateway, the expected next hops on the external router and a real
+Service response through each path. ECMP changes can reset established
+connections even when new requests succeed.
+
+## Recovery
+
+Cordon keeps an existing gateway in service and prevents new placements.
+An unready gateway loses publication. After 30 seconds of observed
+unavailability, Fixed placement can restore capacity on spare candidates.
+All placement uses the remaining eligible nodes. Check
+`status.unavailableNodes`. The original peer, slot and /29 stay reserved
+until cleanup completes. Allow spare capacity for concurrent failures.
+The Agent refreshes Tunnel `status.lastChecked` every 30 seconds. The
+Controller withdraws stale observations after 90 seconds on reconciliation.
+A stalled Agent on a Ready node also enters the replacement grace period.
+While placement is blocked, verified surviving peers can resume publication
+even when too few nodes remain to provision a new Gateway.
+
+Older Agents without a heartbeat rely on node and host conditions. For a
+first upgrade, roll the Controller before the Agents. To roll back across
+the heartbeat change, **roll back the Controller first**, confirm the old
+leader is active, then roll back the Agents. Keep the current CRDs. An old
+Agent cannot refresh a stored heartbeat, so rolling it back alone can
+withdraw working paths. When upgrading again after rollback, restore the
+Agents and verify fresh `lastChecked` values before the Controller.
+
+Check the `AssignmentsResolved` reason before intervening. Denials,
+throttling and quota failures appear as `AWSAccessDenied`, `AWSRateLimited`
+and `CapacityBlocked`. Prefer restoring permissions or adding capacity.
+For exceptional recovery, inspect the cluster-scoped NektarAddressLease,
+including its node UID, Gateway, peer ID and subnet. Both overrides require
+the current **lease UID** as the annotation value.
+
+- For `DisruptionRequired`, annotating the named lease with
+  `nektar.dvzr.io/allow-disruption` allows its normal drain before a
+  successor is ready. This can interrupt traffic.
+- Only after fencing a permanently lost machine, annotate its lease with
+  `nektar.dvzr.io/abandon-node` to skip route and host confirmation.
+  The original Node must be gone or have a different UID. Verify the old
+  host cannot forward traffic again. The Controller still checks ownership
+  and confirms peer removal before freeing the subnet.
+
+The active Controller exposes EC2 operation counts, assignment recovery
+time, blocked Gateways and minimum configured paths on loopback port 8080
+at `/metrics`. Use a Pod port-forward to inspect them.
+
 ## Service publication
 
 Use Cilium with native routing, kube-proxy replacement, the BGP control
@@ -167,5 +222,18 @@ against a second Service during replacement and a mid-drain rollback.
 It also checks five disjoint Services competing for four gateways. The lab uses three
 synthetic zone labels and needs enough Docker memory and disk for ten
 copies of the node and Cilium images.
+
+On the disposable ten-node lab, run `make test-reliability` separately.
+It pauses workers and the API server, stops an Agent on a Ready node,
+replaces a Node, restarts Cilium and injects EC2 failures. It checks fresh
+TCP, persistent TCP and UDP traffic continuously, requires ten consecutive
+responses per allowed flow after recovery and verifies the excluded tables.
+It reports client-side HTTP payload throughput and latency.
+Set `SOAK_SECONDS` to extend the leader restart
+test. For skew and rollback, preload compatible `nektar-controller` and
+`nektar-agent` images on every node and set `PREVIOUS_TAG` to their tag.
+Keep the current CRDs installed. Run `go test ./internal/controller
+-bench BenchmarkLocalPlacement -benchmem` to measure endpoint processing
+and placement at 10, 100 and 1,000 Services.
 
 [Apache License 2.0](LICENSE)

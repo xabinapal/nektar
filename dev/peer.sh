@@ -18,3 +18,9 @@ start nektar-router --network nektar --network name=nektar-clients,ip=203.0.113.
 start nektar-client --network nektar-clients --ip 203.0.113.3
 docker exec nektar-router ip route flush default
 docker exec nektar-client ip route replace default via 203.0.113.2
+# A fresh client advertises the Ethernet MSS before it learns the GRE MTU.
+# Bound replies from remote backends at this simulated network edge only.
+docker exec nektar-router sh -ec '
+    set -- FORWARD -o gre+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    iptables -t mangle -C "$@" 2>/dev/null || iptables -t mangle -A "$@"
+'

@@ -1,3 +1,72 @@
+# Sourced by tests/e2e/operator.sh. Build the external half of GRE and BGP
+# from simulator inventory, independently of the Agent's observations.
+# Index by inside subnet so additions never renumber live BIRD sessions.
+sync_bgp() {
+    peers=$(inventory | jq -c '[.Peers[] | select(.State=="available")] | sort_by(.Inside)') || return 1
+    [ "$peers" != "${active_peers:-}" ] || return 0
+    # Remove retired links before their subnet or outer endpoint is reused.
+    if [ -n "${active_peers:-}" ]; then
+        echo "$active_peers" | jq -r --argjson current "$peers" '
+            .[] | select(.ID | IN($current[].ID) | not) | .Neighbors[0].Local' |
+        while read -r neighbor; do
+            router ip link del "gre$((${neighbor##*.} / 8 + 1))"
+        done
+    fi
+    docker cp dev/bird.conf nektar-router:/etc/bird.conf
+    echo "$peers" | jq -r '.[] |
+        [.Router,.Outer,.Neighbors[0].Local,.Neighbors[].Remote] | @tsv' |
+    while read -r local_ip remote_ip neighbor first second; do
+        i=$((${neighbor##*.} / 8 + 1))
+        if ! router ip link show "gre$i" >/dev/null 2>&1; then
+            router ip tunnel add "gre$i" mode gre local "$local_ip" remote "$remote_ip"
+            router ip addr add "$first/29" dev "gre$i"
+            router ip addr add "$second/29" dev "gre$i"
+            router ip link set "gre$i" up
+        fi
+        for ip in "$first" "$second"; do
+            router sh -ec 'echo "$1" >> /etc/bird.conf' sh \
+                "protocol bgp peer${i}_${ip##*.} from cilium { source address $ip; neighbor $neighbor; }"
+        done
+    done
+    if [ "${domains:-}" = active ]; then
+        router cp /etc/bird.conf /etc/nektar-base.conf
+        configure_tables
+    elif [ -n "${active_peers:-}" ]; then
+        router bird -p && router birdc configure
+    fi
+    active_peers=$peers
+}
+
+start_bgp() {
+    active_peers=
+    sync_bgp
+    if [ "${1:-}" = initial ]; then
+        check_tunnels
+        # The first peer has never established its second session.
+        router sed -i '/protocol bgp peer1_3 /s/{/{ disabled;/' /etc/bird.conf
+    fi
+    router bird -p
+    router bird
+}
+
+stop_bgp() {
+    router birdc down
+    for dev in $(router ip -j link | jq -r '.[].ifname | select(test("^gre[1-9][0-9]*$"))'); do
+        router ip link del "$dev"
+    done
+    active_peers=
+}
+
+# The Gateway reports distinct peers and individual neighbor addresses.
+coverage() {
+    kubectl get nektargateway lab -o json | jq -e --argjson paths "$1" --argjson sessions "$2" '
+        .status.observedGeneration == .metadata.generation and
+        (.status.services | length == 1) and .status.services[0].name == "echo" and
+        .status.services[0].configuredPaths == $paths and
+        ([.status.bgp[]?.established[]?] | length == $sessions)
+    ' >/dev/null
+}
+
 # Exercise the simulator's effective propagation with separate Linux routing
 # tables. Only the VIP actually learned by BIRD can enter a client table.
 isolation() (
@@ -43,10 +112,14 @@ isolation() (
         router ip route add unreachable default table "10$n"
         router ip rule add pref "10$n" from "203.0.113.1$n" to "$vip" table "10$n"
     done
+    domains=active
     configure_tables
+    isolated() {
+        router ip -j route show table "$1" exact "$vip/32" | jq -e 'length==0' >/dev/null
+    }
     installed() {
         router ip -j route show table "$1" exact "$vip/32" | jq -e --argjson count "$2" '
-            length==1 and .[0].protocol=="bird" and (.[0].nexthops|length)==$count' >/dev/null
+            length==1 and .[0].protocol=="bird" and (.[0].nexthops|length==$count and all(.[]; .weight==1))' >/dev/null
     }
     for n in 3 4 1 2; do
         source_ip="203.0.113.1$n"
@@ -56,11 +129,12 @@ isolation() (
         if [ "$n" -ge 3 ]; then
             [ -n "$tcp" ] && [ -n "$udp" ] || exit 1
         else
-            [ -z "$(router ip route show table "10$n" exact "$vip/32")" ]
+            isolated "10$n"
             [ -z "$tcp$udp" ]
         fi
     done
     if [ "$1" -eq 10 ]; then routing_drift; fi
+    if [ "$#" -gt 1 ]; then "$2"; fi
     echo "Verified TCP and UDP isolation across four routing tables with $1 paths"
 )
 

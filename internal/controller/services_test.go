@@ -114,3 +114,34 @@ func TestServicePlacement(t *testing.T) {
 		t.Fatal("ignored explicit selector")
 	}
 }
+
+// Benchmark a changing Local endpoint across ten candidates. API and
+// dataplane latency are measured separately in the Kind scenarios.
+func BenchmarkLocalPlacement(b *testing.B) {
+	for _, count := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			g, nodes := cluster()
+			g.Spec.Placement.Replicas = 4
+			services := make([]corev1.Service, count)
+			endpoints := make([]discovery.EndpointSlice, count)
+			for i := range services {
+				s := &services[i]
+				s.Name = fmt.Sprintf("svc-%04d", i)
+				s.Spec.Type, s.Spec.ExternalTrafficPolicy = corev1.ServiceTypeLoadBalancer, "Local"
+				s.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: fmt.Sprintf("198.18.%d.%d", i/256, i%256)}}
+				e := &endpoints[i]
+				e.Labels = map[string]string{discovery.LabelServiceName: s.Name}
+				e.AddressType = discovery.AddressTypeIPv4
+				for j := range 3 {
+					e.Endpoints = append(e.Endpoints, discovery.Endpoint{Addresses: []string{"10.244.0.1"}, NodeName: &nodes[(i+j)%len(nodes)].Name})
+				}
+			}
+			for i := 0; b.Loop(); i++ {
+				endpoints[i%count].Endpoints[0].Conditions.Ready = new(i/count%2 == 1)
+				if _, err := selectNodes(&g, nodes, nil, nil, resolveServices(services, endpoints)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
