@@ -157,6 +157,6 @@ def discover(aws):
             lab = Lab(aws, t[RUN], t[PLATFORM], tgw["TransitGatewayId"])
             if t.get("Name") == lab.name + "-gateway":
                 return lab
-        except (KeyError, ValueError):
+        except KeyError, ValueError:
             continue
     return None

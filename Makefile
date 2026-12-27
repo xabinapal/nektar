@@ -34,6 +34,7 @@ RELEASE_ARTIFACTS := $(RELEASE_BINARIES) $(addsuffix .sbom.json,$(RELEASE_BINARI
 .PHONY: test test-unit test-integration build build-controller build-agent verify ci clean
 .PHONY: image image-controller image-agent image-check
 .PHONY: chart release-check release-binaries release-snapshot release-checksums release-image-check
+.PHONY: acceptance-check
 .PHONY: dev-up dev-status dev-down test-kind test-reliability
 
 help: ## Show the canonical repository commands.
@@ -173,3 +174,8 @@ test-kind: ## Test operator reconciliation and multipath forwarding in Kind.
 
 test-reliability: ## Exercise failure and recovery in a disposable ten-node Kind lab.
 	@sh dev/cluster.sh reliability
+
+acceptance-check: ## Check the AWS harness offline.
+	@cd tests/acceptance && uv run --locked ruff format --check .
+	@cd tests/acceptance && uv run --locked ruff check .
+	@cd tests/acceptance && uv run --locked python -m unittest
