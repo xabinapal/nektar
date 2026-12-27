@@ -74,6 +74,11 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		return err
 	}
 
+	// A watch can wake the controller before its scheduled retry. Still
+	// process local revocations, but never let that wakeup bypass EC2 backoff.
+	if r.backoff.IsInBackOffSinceUpdate(string(g.UID), time.Now()) {
+		return errThrottled
+	}
 	inv, err := r.cloud.Inspect(ctx, g)
 	if err != nil {
 		return err
@@ -129,6 +134,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			break
 		}
 	}
+
 	if deleting {
 		for _, l := range owned {
 			return r.removeLease(ctx, g, inv, l)
@@ -212,24 +218,39 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	// Reconcile existing reservations before asking for additional capacity.
 	var configs unstructured.UnstructuredList
 	var conflict error
+	var rejected string
 	for _, n := range nodes {
 		if l := owned[n.UID]; l != nil {
 			if l.DeletionTimestamp != nil || !controllerutil.ContainsFinalizer(l, finalizer) {
 				return awsclient.ErrConflict
 			}
-			if err := r.peer(ctx, g, inv, l, n, services, &configs); errors.Is(err, errBGPConflict) {
+			if err = r.peer(ctx, g, inv, l, n, services, &configs); errors.Is(err, errBGPConflict) {
 				// One conflicting Cilium object must not prevent other
 				// assignments from refreshing their Service selection.
-				conflict = err
+				conflict, err = err, nil
+			} else if awsclient.Rejection(err) == "CapacityBlocked" && !l.Status.Creating && l.Status.ConnectPeerID == "" {
+				rejected = l.Spec.ConnectAttachmentID
+				break
 			} else if err != nil {
 				return err
 			}
 		}
 	}
 
-	// A changed primary address invalidates the immutable peer. Keep
-	// healthy peers publishing while waiting for the new ENI or cleanup.
-	if drain == nil && changed != nil {
+	if drain != nil {
+		return drain
+	}
+	var next *api.NektarAddressLease
+	if blocked == nil && rejected == "" && need > 0 {
+		next, err = nextLease(g, nodes, owned, leases.Items, inv, need)
+		if err == nil && free < need {
+			err = r.addAttachment(ctx, g)
+		}
+	}
+	capacityBlocked := errors.Is(err, allocator.ErrExhausted) || awsclient.Rejection(err) == "CapacityBlocked"
+	// A changed primary address invalidates the immutable peer. Use spare
+	// capacity first and let other peers refresh while its cleanup waits.
+	if changed != nil && (need == 0 || blocked != nil || capacityBlocked) {
 		if err := r.cloud.VerifyNodes(ctx, inv, []string{address}); err != nil {
 			return err
 		}
@@ -238,16 +259,16 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	if blocked != nil {
 		return blocked
 	}
-
-	var next *api.NektarAddressLease
-	if need > 0 {
-		next, err = nextLease(g, nodes, owned, leases.Items, inv, need)
-		if err != nil {
-			return err
+	if capacityBlocked {
+		if l := disruptiveCandidate(nodes, owned, rejected); l != nil {
+			if conflict == nil && approved(l, "allow-disruption") {
+				return r.removeLease(ctx, g, inv, l)
+			}
+			return fmt.Errorf("%w: no spare for %s (lease %s)", errDisruption, l.Spec.NodeRef.Name, l.Name)
 		}
 	}
-	if free < need {
-		return r.addAttachment(ctx, g)
+	if err != nil {
+		return err
 	}
 	if next == nil {
 		if conflict != nil || retiring == nil {
@@ -265,6 +286,27 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	}
 	g.Status.LastAssignmentGeneration = next.Spec.AssignmentGeneration
 	return errPending
+}
+
+func disruptiveCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, attachment string) *api.NektarAddressLease {
+	var first *api.NektarAddressLease
+	for id, l := range owned {
+		// A rejected peer create can only benefit from a slot on its own
+		// attachment. An unbound reservation cannot free an EC2 peer slot.
+		if attachment != "" && (l.Spec.ConnectAttachmentID != attachment || l.Status.ConnectPeerID == "") {
+			continue
+		}
+		if slices.ContainsFunc(nodes, func(n *corev1.Node) bool { return n.UID == id }) {
+			continue
+		}
+		if approved(l, "allow-disruption") {
+			return l
+		}
+		if first == nil || l.Name < first.Name {
+			first = l
+		}
+	}
+	return first
 }
 
 // Keep one spare during replacement. If several Local Services are moving,
@@ -298,7 +340,9 @@ func nextStep(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease,
 			}
 		}
 	}
-	return nil, max(1, growth+1)
+	// After an approved disruptive drain, use the freed slot before
+	// asking permission to retire another incumbent.
+	return nil, max(1, growth)
 }
 
 func retirementCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, services []service, selected map[types.UID]bool, missing int, incoming types.UID) *api.NektarAddressLease {
@@ -406,7 +450,8 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awscli
 			return r.removeLease(ctx, g, inv, l)
 		}
 		if inv.Count(l.Spec.ConnectAttachmentID) >= peersPerAttachment {
-			return errCapacity
+			// A foreign peer took the slot before our first write. Replan on another attachment.
+			return r.removeLease(ctx, g, inv, l)
 		}
 		l.Status.Creating = true
 		if err := r.Status().Update(ctx, l); err != nil {

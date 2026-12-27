@@ -55,6 +55,7 @@ func TestRollingReplacement(t *testing.T) {
 	}
 	check(nil, 2)
 	add(0)
+	check(nil, 1) // One released slot suffices to restore the first successor.
 	add(1)
 	check(nil, 1)
 	add(2)

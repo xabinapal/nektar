@@ -177,14 +177,24 @@ func (c *Client) CreatePeer(ctx context.Context, g *api.NektarGateway, l *api.Ne
 // Only an explicit rejection permits retrying a create without first
 // recovering a resource. Timeouts and server errors are indeterminate.
 func Rejected(err error) bool {
+	return Rejection(err) != ""
+}
+
+func Rejection(err error) string {
 	var e smithy.APIError
 	if errors.As(err, &e) {
 		switch e.ErrorCode() {
-		case "UnauthorizedOperation", "AuthFailure", "InvalidParameterValue", "RequestLimitExceeded", "Throttling", "TransitGatewayConnectPeerLimitExceeded":
-			return true
+		case "UnauthorizedOperation", "AuthFailure", "AccessDenied", "AccessDeniedException":
+			return "AWSAccessDenied"
+		case "RequestLimitExceeded", "Throttling", "ThrottlingException":
+			return "AWSRateLimited"
+		case "TransitGatewayConnectPeerLimitExceeded", "TransitGatewayAttachmentLimitExceeded", "TransitGatewayConnectLimitExceeded":
+			return "CapacityBlocked"
+		case "InvalidParameterValue":
+			return "AWSInvalidParameter"
 		}
 	}
-	return false
+	return ""
 }
 
 func (c *Client) DeletePeer(ctx context.Context, id string) error {

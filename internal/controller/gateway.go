@@ -14,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/flowcontrol"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -35,7 +36,8 @@ var (
 	errRoutes      = errors.New("invalid return networks")
 	errPending     = errors.New("waiting for current Connect resources")
 	errUncertain   = errors.New("waiting for confirmation of a previous create")
-	errCapacity    = errors.New("insufficient Connect peer capacity")
+	errThrottled   = errors.New("EC2 throttled the request. Retrying with backoff")
+	errDisruption  = errors.New("replacement requires disruption")
 	errUnavailable = errors.New("gateway node unavailable, retaining its peer and subnet")
 	errPlacement   = errors.New("cannot match the requested gateway nodes")
 )
@@ -45,6 +47,7 @@ type reconciler struct {
 	reader     client.Reader
 	cloud      *awsclient.Client
 	agentNodes client.MatchingLabels
+	backoff    *flowcontrol.Backoff
 }
 
 func Setup(ctx context.Context, mgr ctrl.Manager) error {
@@ -56,7 +59,8 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 	if err != nil {
 		return err
 	}
-	r := &reconciler{Client: mgr.GetClient(), reader: mgr.GetAPIReader(), cloud: awsclient.New(cfg, string(system.UID))}
+	r := &reconciler{Client: mgr.GetClient(), reader: mgr.GetAPIReader(), cloud: awsclient.New(cfg, string(system.UID)),
+		backoff: flowcontrol.NewBackOffWithJitter(2*time.Second, 45*time.Second, 0.25)}
 	if err := json.Unmarshal([]byte(os.Getenv("AGENT_NODE_SELECTOR")), &r.agentNodes); err != nil || len(r.agentNodes) == 0 {
 		return fmt.Errorf("AGENT_NODE_SELECTOR requires explicit Agent node labels")
 	}
@@ -64,7 +68,8 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 	changes := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 		return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() || e.ObjectNew.GetDeletionTimestamp() != nil && e.ObjectOld.GetDeletionTimestamp() == nil
 	}}
-	return ctrl.NewControllerManagedBy(mgr).For(&api.NektarGateway{}, builder.WithPredicates(changes)).
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&api.NektarGateway{}, builder.WithPredicates(changes)).
 		Watches(&api.NektarTunnel{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 			ref := obj.(*api.NektarTunnel).Spec.GatewayRef
 			return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}}}
@@ -90,6 +95,14 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	g.Status.BGP = nil
 	g.Status.UnavailableNodes = nil
 	err := r.sync(ctx, &g)
+	key := string(g.UID)
+	if awsclient.Rejection(err) == "AWSRateLimited" {
+		r.backoff.GC()
+		r.backoff.Next(key, time.Now())
+		err = errThrottled
+	} else if err == nil {
+		r.backoff.Reset(key)
+	}
 	if deleting && err == nil {
 		controllerutil.RemoveFinalizer(&g, finalizer)
 		return ctrl.Result{}, r.Update(ctx, &g)
@@ -111,7 +124,9 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		condition.Reason, condition.Message = "BGPConflict", errBGPConflict.Error()
 	case errors.Is(err, awsclient.ErrConflict):
 		condition.Reason, condition.Message = "OwnershipConflict", awsclient.ErrConflict.Error()
-	case errors.Is(err, allocator.ErrExhausted), errors.Is(err, errCapacity):
+	case errors.Is(err, errDisruption):
+		condition.Reason, condition.Message = "DisruptionRequired", err.Error()
+	case errors.Is(err, allocator.ErrExhausted):
 		condition.Reason, condition.Message = "CapacityBlocked", err.Error()
 	case errors.Is(err, awsclient.ErrRouteTables):
 		condition.Reason, condition.Message = "InvalidRouteTables", err.Error()
@@ -123,6 +138,20 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		condition.Reason, condition.Message = "NodeUnavailable", err.Error()
 	case errors.Is(err, errPlacement):
 		condition.Reason, condition.Message = "PlacementBlocked", errPlacement.Error()
+	case errors.Is(err, errThrottled):
+		condition.Reason, condition.Message = "AWSRateLimited", errThrottled.Error()
+		delay = r.backoff.Get(key)
+	case awsclient.Rejection(err) != "":
+		condition.Reason = awsclient.Rejection(err)
+		switch condition.Reason {
+		case "AWSAccessDenied":
+			condition.Message = "EC2 denied the request. Check Controller permissions"
+			delay = time.Minute
+		case "CapacityBlocked":
+			condition.Message = "EC2 rejected the request due to a Connect quota"
+		default:
+			condition.Message = "EC2 rejected a parameter. Refreshing inventory"
+		}
 	default:
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "InventoryUnavailable", "Cannot reconcile Connect resources"
 		ctrl.LoggerFrom(ctx).Error(err, "Reconciliation blocked")

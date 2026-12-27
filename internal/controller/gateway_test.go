@@ -6,10 +6,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/smithy-go"
+	"k8s.io/apimachinery/pkg/types"
+
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
-	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/dvzrio/nektar/internal/awsclient"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -79,7 +82,7 @@ func TestAttachmentCheckpoints(t *testing.T) {
 	if err := r.removeAttachment(ctx, g, inv, nil, 0); !errors.Is(err, errUncertain) || len(g.Status.Attachments) != 1 {
 		t.Fatal("forgot an initially invisible create")
 	}
-	found := map[string]*types.TransitGatewayConnect{"token": {State: "available"}}
+	found := map[string]*ec2types.TransitGatewayConnect{"token": {State: "available"}}
 	if err := r.removeAttachment(ctx, g, inv, found, 0); !errors.Is(err, errPending) || !g.Status.Attachments[0].Retiring {
 		t.Fatal("did not checkpoint retirement before deletion")
 	}
@@ -118,5 +121,46 @@ func TestAbandonmentRequiresIndependentNodeIdentity(t *testing.T) {
 		if got, err := r.lostNode(t.Context(), l); got != tc.want || (errors.Is(tc.reader.err, context.DeadlineExceeded) && err == nil) {
 			t.Fatalf("unexpected abandonment %v, %v", got, err)
 		}
+	}
+}
+
+func TestRejectionAndDisruption(t *testing.T) {
+	for code, reason := range map[string]string{
+		"UnauthorizedOperation":                  "AWSAccessDenied",
+		"RequestLimitExceeded":                   "AWSRateLimited",
+		"TransitGatewayConnectPeerLimitExceeded": "CapacityBlocked",
+		"TransitGatewayAttachmentLimitExceeded":  "CapacityBlocked",
+		"InternalError":                          "",
+	} {
+		err := &smithy.GenericAPIError{Code: code}
+		if awsclient.Rejection(err) != reason || awsclient.Rejected(err) != (reason != "") {
+			t.Fatal(code)
+		}
+	}
+	_, nodes := cluster()
+	chosen := []*corev1.Node{&nodes[0], &nodes[2]}
+	owned := map[types.UID]*api.NektarAddressLease{}
+	for _, n := range nodes[:2] {
+		owned[n.UID] = &api.NektarAddressLease{ObjectMeta: metav1.ObjectMeta{UID: n.UID, Annotations: map[string]string{"nektar.dvzr.io/allow-disruption": string(nodes[0].UID)}}}
+	}
+	candidate := disruptiveCandidate(chosen, owned, "")
+	if candidate != owned[nodes[1].UID] || approved(candidate, "allow-disruption") {
+		t.Fatal("unsafe approval")
+	}
+	candidate.Annotations["nektar.dvzr.io/allow-disruption"] = string(candidate.UID)
+	if !approved(candidate, "allow-disruption") {
+		t.Fatal("missing exact approval")
+	}
+	candidate.Spec.ConnectAttachmentID = "a"
+	if disruptiveCandidate(chosen, owned, "a") != nil {
+		t.Fatal("unbound lease cannot free a peer slot")
+	}
+	candidate.Status.ConnectPeerID = "peer"
+	if disruptiveCandidate(chosen, owned, "a") != candidate || disruptiveCandidate(chosen, owned, "b") != nil {
+		t.Fatal("wrong attachment for peer rejection")
+	}
+	delete(owned, candidate.UID)
+	if disruptiveCandidate(chosen, owned, "") != nil {
+		t.Fatal("would sacrifice a selected peer")
 	}
 }
