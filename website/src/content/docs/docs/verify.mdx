@@ -1,0 +1,106 @@
+---
+title: Verify connectivity
+description: Check the Service address, the two gateway nodes, the AWS routes and a request from the client network.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+This procedure uses the [example Service](../services/) at `10.250.0.10:8080`. Run kubectl against the cluster. Run the AWS CLI in the transit gateway account and Region. Run curl on a client in `10.20.0.0/16`.
+
+Use an operator identity that can read Kubernetes resources and call `ec2:DescribeTransitGatewayConnectPeers` and `ec2:SearchTransitGatewayRoutes`. The final check needs access to both nodes and `tcpdump`.
+
+## 1. Check the Service
+
+<Snippet code={`kubectl -n apps get service echo -o wide
+kubectl -n apps get endpointslices -l kubernetes.io/service-name=echo -o yaml
+kubectl -n apps get nektargateway private -o json | jq .status.services`} />
+
+Check for the IP `10.250.0.10`, a ready IPv4 endpoint and an entry named `echo`. With the example policy `Cluster`, expect `eligible: 2`, `configuredPaths: 2` and `reason: MultiplePaths`. These values describe what the Controller configured. Use the next checks to see what AWS learned.
+
+For `Local`, compare the endpoint node names with the tunnel assignments. A single Pod can give you only one local path.
+
+## 2. Compare the peers
+
+export const peers = `kubectl -n apps get nektargateway private -o json | jq '
+  {generation: .metadata.generation,
+   observed: .status.observedGeneration,
+   attachments: .status.attachments,
+   bgp: .status.bgp}'
+kubectl get nektartunnels -o json | jq '
+  .items[] | select(.spec.gatewayRef.namespace == "apps"
+    and .spec.gatewayRef.name == "private") |
+  {node: .spec.nodeRef.name, peer: .spec.aws.connectPeerID,
+   neighbors: .spec.gre.remoteAddresses, device: .status.interface}'`;
+
+<Snippet code={peers} />
+
+The two generations must match. Expect two node names and two peer IDs. For each node, compare the two `neighbors` with `status.bgp[].established`. Copy the Connect attachment ID from `status.attachments[].id`.
+
+Use that ID in the following command. Repeat for each attachment if the gateway has several.
+
+export const sessions = `CONNECT=tgw-attach-00000000000000001
+aws ec2 describe-transit-gateway-connect-peers \\
+  --filters "Name=transit-gateway-attachment-id,Values=$CONNECT" \\
+  --output json | jq '
+  .TransitGatewayConnectPeers[] |
+  {peer: .TransitGatewayConnectPeerId, state: .State,
+   sessions: [.ConnectPeerConfiguration.BgpConfigurations[] |
+     {address: .TransitGatewayAddress, state: .BgpStatus}]}'`;
+
+<Snippet code={sessions} />
+
+Match the AWS peer IDs to the tunnels. For each peer, expect `available` and two sessions with status `up`. Four sessions on two peers give two paths. See [Connect peers](https://docs.aws.amazon.com/vpc/latest/tgw/tgw-connect.html) for the role of each session.
+
+## 3. Check both route tables
+
+Use the IDs from [Prepare AWS](../aws/). In the VPC console, open **Transit gateway route tables**, select each table and open **Routes**. You can also use the [AWS route search command](https://docs.aws.amazon.com/cli/latest/reference/ec2/search-transit-gateway-routes.html).
+
+export const routes = `REQUESTS=tgw-rtb-00000000000000003
+REPLIES=tgw-rtb-00000000000000002
+aws ec2 search-transit-gateway-routes \\
+  --transit-gateway-route-table-id "$REQUESTS" \\
+  --filters Name=route-search.exact-match,Values=10.250.0.10/32
+aws ec2 search-transit-gateway-routes \\
+  --transit-gateway-route-table-id "$REPLIES" \\
+  --filters Name=route-search.exact-match,Values=10.20.0.0/16`;
+
+<Snippet code={routes} />
+
+The request table must have an active propagated `/32` route through the Connect attachment. Two paths on the same attachment can show the **same attachment ID twice**. The reply table must have the active client prefix through the client VPC attachment.
+
+To check isolation, select a table whose clients must have no route to this Service. Use the IP alone for a longest-prefix match. An exact search for the `/32` would miss a broader route.
+
+export const isolation = `EXCLUDED=tgw-rtb-00000000000000005
+aws ec2 search-transit-gateway-routes \\
+  --transit-gateway-route-table-id "$EXCLUDED" \\
+  --filters Name=route-search.longest-prefix-match,Values=10.250.0.10`;
+
+<Snippet code={isolation} />
+
+Expect no route that can forward traffic to the Service. Inspect any match, including a default route. If that network has a test client, confirm that it cannot connect. A timeout by itself can also mean the application is down. Check the allowed client next.
+
+## 4. Send client requests
+
+Run the following command on the allowed client. Use a new connection for each request.
+
+export const requests = `for i in 1 2 3 4 5; do
+  curl --fail --silent --show-error --max-time 5 http://10.250.0.10:8080/ || break
+  echo
+done`;
+
+<Snippet code={requests} />
+
+Expect five replies with the text `echo`. This checks both directions. The response names the application Pod. Use the tunnel interfaces to identify the gateway nodes.
+
+## 5. Confirm both paths carry traffic
+
+On each gateway node, use the device name from step 2. Observe the tunnel while the client makes a series of fresh connections. Replace the example interface with the value of `status.interface`.
+
+export const capture = `DEVICE=nkt123456789abc
+sudo tcpdump -nn -i "$DEVICE" 'host 10.250.0.10 and tcp port 8080'`;
+
+<Snippet code={capture} />
+
+Look for requests to the Service IP and replies from it on both nodes. Press Ctrl+C to stop the capture. ECMP distributes flows. It can select the same path for several consecutive connections. A persistent connection normally stays on one path.
+
+If a check fails, start at the corresponding step in [Troubleshooting](../troubleshooting/).

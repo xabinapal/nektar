@@ -1,0 +1,48 @@
+---
+title: NektarAddressLease
+description: A lease reserves one inside network for one Connect peer. The Controller uses it to resume work after a restart or a lost AWS response.
+---
+
+import ApiFields from "../../../components/site/ApiFields.astro";
+import Snippet from "../../../components/site/Snippet.astro";
+
+`NektarAddressLease` is a cluster resource in `nektar.dvzr.io/v1alpha1`. Its lifetime follows the peer. The [Controller leader lease](../monitor/#read-controller-metrics) is a different Kubernetes resource.
+
+## Inspect reservations
+
+<Snippet code={`kubectl get nektaraddressleases
+kubectl explain nektaraddresslease.spec --recursive`} />
+
+Match the node, inside CIDR and peer ID with a [tunnel](../tunnel/). Inspect the gateway reference and UID before you use a recovery procedure.
+
+## How a reservation works
+
+1. The Controller reads the Connect peers on the transit gateway and the cluster’s leases. It selects a free `/29` from the [inside pool](../routing/#inside-addresses).
+2. The Controller creates a lease. Its name depends on the AWS account, Region, transit gateway and inside CIDR. Two assignments in that scope cannot reserve the same CIDR in the cluster.
+3. The Controller records the intent to create the peer before it calls EC2. It matches the AWS result by identity and ownership tags.
+4. After AWS supplies the peer ID and outer address, the Controller can issue the tunnel assignment.
+5. On removal, the Controller retains the reservation until it confirms that AWS has removed the peer.
+
+The specification is immutable. `scope` identifies the account, Region and transit gateway. `gatewayRef`, `nodeRef` and `assignmentGeneration` bind the reservation to one assignment. The other fields identify the Connect attachment, node address, ASN and inside CIDR.
+
+## Read the status
+
+- `creating` means the Controller must confirm the result of a peer creation request. `connectPeerID` and `transitGatewayOuterAddress` record the observed AWS values.
+- `published` records that a publication may have taken effect. The Controller must check withdrawal before it removes BGP. Use gateway status and the AWS route to check current reachability.
+- `unavailableSince` starts the replacement grace period. A lease does not expire when the period ends.
+- `draining` means retirement has started. The Controller completes the drain even if the gateway selector changes back.
+
+## Match AWS ownership
+
+In the VPC console, compare the tags on the Connect attachment and peer. Both carry the prefix `nektar.dvzr.io/`.
+
+- `managed` has the value `true`.
+- `cluster-uid` identifies the cluster’s `kube-system` namespace. `gateway-uid` identifies the specific gateway object.
+- `attachment` contains the creation token on a Connect attachment. `assignment` identifies the node assignment on a peer.
+- `spec-hash` identifies the settings the Controller used to create the resource.
+
+The Controller checks these values before it changes resources. Editing a tag or deleting a lease can prevent it from confirming ownership. For blocked cleanup or a lost node, use [Recovery](../recovery/).
+
+## Field list
+
+<ApiFields resource="nektaraddressleases" />

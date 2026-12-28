@@ -1,0 +1,72 @@
+---
+title: NektarGateway API
+description: A NektarGateway specifies the AWS connection, the gateway nodes, the client networks and the Services to publish in one namespace.
+---
+
+import ApiFields from "../../../components/site/ApiFields.astro";
+import Snippet from "../../../components/site/Snippet.astro";
+
+Use `apiVersion: nektar.dvzr.io/v1alpha1` and `kind: NektarGateway`. The resource is namespaced. See [Create a gateway](../gateway/) for a complete manifest.
+
+Check the fields available in your cluster.
+
+<Snippet code="kubectl explain nektargateway.spec --api-version=nektar.dvzr.io/v1alpha1 --recursive" />
+
+## AWS settings
+
+Set `spec.aws.transitGatewayID` to the transit gateway ID and `spec.aws.transportAttachmentID` to its VPC attachment for the node network. Each ID uses its AWS prefix and 17 lowercase hexadecimal digits.
+
+- `insidePool` accepts an aligned IPv4 prefix within `169.254.0.0/16`. The prefix length can be 16 through 28. Each peer needs one available `/29`. The smallest pool has space for two peers before exclusions.
+- `routeTables.association` takes one transit gateway route table ID. The table must have routes to the clients.
+- `routeTables.propagation` takes one or more distinct table IDs. These are the only tables that should receive routes from the managed Connect attachments.
+
+Omit `routeTables` to use [AWS-managed relationships](../routing/#keep-the-aws-defaults). The complete `aws` object is immutable. This includes changing from default to explicit routing.
+
+## BGP and return routes
+
+`spec.bgp.localASN` is the autonomous system number that Cilium uses on all peers of this gateway. Nektar uses external BGP. The local ASN must differ from the Amazon-side ASN. The API accepts integers from `1` through `4294967294` except `23456` and `65535`. The Controller reads the remote ASN from AWS.
+
+`spec.returnCIDRs` takes 1 to 16 aligned, disjoint IPv4 unicast prefixes. Use the network address for each prefix. For example, use `10.20.0.0/16` for a client at `10.20.0.35`. A default route is invalid. The Controller rejects overlaps with gateway addresses, the inside pool and transit gateway address blocks.
+
+Both `localASN` and `returnCIDRs` are immutable. To change either, [replace the gateway](../maintenance/#replace-a-gateway).
+
+## Node selection
+
+`spec.placement.nodeSelector` must contain at least one match label or expression. The Agent’s Helm selector also applies. Use [Kubernetes label selectors](https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/) for both node and Service selection.
+
+- `Fixed` uses `spec.placement.replicas`. The default is three and the minimum is two.
+- `All` selects all matching eligible nodes. Omit `replicas`.
+
+You can change `placement`. Removing a node from the selector can withdraw a route before a new peer is ready. See [Node placement](../placement/) for selection order and capacity.
+
+## Service selection
+
+`spec.services.selector.matchLabels` must contain at least one label. You can also add `matchExpressions`. Use `In` and `NotIn` with values. Use `Exists` and `DoesNotExist` without values. The Service must satisfy all the rules in the same namespace as the gateway.
+
+Nektar selects Services of type `LoadBalancer` with class `io.cilium/bgp-control-plane` or no class. It uses IPv4 addresses from `status.loadBalancer.ingress`. An IPv4 [EndpointSlice](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/) must have at least one address on a non-terminating endpoint. Nektar treats an absent `ready` condition as ready. For `Local`, the endpoint’s `nodeName` must identify the gateway node.
+
+The Controller skips slices with a deletion timestamp. It also skips slices that name an old Service UID as their owner. A manually managed slice can match by the `kubernetes.io/service-name` label without a Service owner reference.
+
+You can change the selector. Removing `services` withdraws publications and keeps the gateway and its BGP configuration.
+
+## Assignment status
+
+The Controller writes `status`. Compare `observedGeneration` with `metadata.generation` before you use it.
+
+- `desired` counts the requested nodes. `assigned` counts assigned peers. `observed` counts matching host observations.
+- `attachments` records the creation token, AWS ID, observed association and propagation targets. An ID can be absent while the Controller confirms a create. `retiring` records a pending removal.
+- `lastAssignmentGeneration` identifies the latest assignment sequence. `pendingPlacement` lists a proposed set and the time it became preferable.
+- `unavailableNodes` lists nodes whose old reservations the Controller still holds.
+- `conditions` contains `AssignmentsResolved`, `HostsObserved` and `ServiceCoverage`. Each includes a status, reason, message and transition time.
+
+## Publication status
+
+`status.services` has an entry for each selected Service. Compare its `policy` and `ipv4` with the Service. `eligible` counts suitable selected nodes. `configuredPaths` counts peers with an active advertisement selector and at least one established session. Use `reason` to [diagnose a missing path](../troubleshooting/#a-service-has-too-few-paths).
+
+`status.bgp` groups established neighbors by node. Each entry compares the [expected IPv4 route count](../monitor/#interpret-the-bgp-counts) with reports from the established neighbors. To verify the exact prefix, [inspect the transit gateway table](../verify/#3-check-both-route-tables).
+
+## Field list
+
+The list comes from the CRD in the Helm chart. A required field inside an optional object is required only when you include that object. `[]` indicates an entry in an array.
+
+<ApiFields resource="nektargateways" />

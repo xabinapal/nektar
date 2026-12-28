@@ -1,0 +1,74 @@
+---
+title: Install Nektar
+description: Label the gateway nodes. Install the Controller, the Agent and the custom resource definitions with Helm.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+Complete the [AWS network](../aws/), [Cilium](../cilium/) and [IAM role](../permissions/) steps. The commands use release `nektar` in namespace `nektar-system`. Use one installation per cluster.
+
+## Label the nodes
+
+Choose two Ready nodes in the transport VPC. Check that the VPC attachment covers their Availability Zones. Use the actual node names from the first command.
+
+<Snippet code={`kubectl get nodes -o wide -L topology.kubernetes.io/zone
+kubectl label node worker-a worker-b nektar.dvzr.io/gateway-candidate=true
+kubectl get nodes -l nektar.dvzr.io/gateway-candidate=true`} />
+
+By default, the Agent runs on every node with this label. Each gateway can select a subset. See [Node placement](../placement/) for dedicated nodes and taints.
+
+## Configure the Controller
+
+For EKS with an IAM role for the service account, save the following as `nektar-values.yaml`. Replace the example role ARN and Region. The role must trust `system:serviceaccount:nektar-system:nektar-controller`.
+
+export const values = `controller:
+  serviceAccount:
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/nektar-controller
+  env:
+    - name: AWS_REGION
+      value: eu-west-3
+    - name: AWS_EC2_METADATA_DISABLED
+      value: "true"`;
+
+<Snippet label="YAML" code={values} />
+
+For another workload identity provider, use its service account settings. The example disables SDK fallback to the EC2 instance profile. It uses the default two Controller replicas. See [Helm values](../helm/) for other options.
+
+## Download the chart
+
+Check the target cluster. [Helm pull](https://helm.sh/docs/helm/helm_pull/) selects the latest stable chart when you omit `--version`. Use a new directory so that you inspect and install the same package.
+
+export const download = `kubectl config current-context
+CHART_DIR=$(mktemp -d)
+helm pull oci://ghcr.io/dvzrio/charts/nektar --untar --untardir "$CHART_DIR"
+CHART="$CHART_DIR/nektar"
+helm show chart "$CHART"`;
+
+<Snippet code={download} />
+
+Check `version` for the chart release and `appVersion` for the default Controller and Agent image tags. These versions can differ. To reproduce a specific installation, add `--version` and the chart version to `helm pull`.
+
+## Install the chart
+
+Run the following command in the same terminal, from the directory with `nektar-values.yaml`. For an existing installation, use the [upgrade procedure](../maintenance/#upgrade-nektar).
+
+export const install = `helm install nektar "$CHART" \\
+  --namespace nektar-system --create-namespace \\
+  --values nektar-values.yaml --wait`;
+
+<Snippet code={install} />
+
+## Check the installation
+
+export const check = `kubectl -n nektar-system rollout status deployment/nektar-controller
+kubectl -n nektar-system rollout status daemonset/nektar-agent
+kubectl -n nektar-system get pods -o wide
+kubectl get crd nektargateways.nektar.dvzr.io \\
+  nektartunnels.nektar.dvzr.io nektaraddressleases.nektar.dvzr.io`;
+
+<Snippet code={check} />
+
+Expect two Ready Controller Pods on different nodes. Check for one Ready Agent on **each** candidate. A DaemonSet with no matching nodes can complete its rollout with zero Pods.
+
+After these checks, you can discard the temporary chart directory. Keep your values file for upgrades. The first [gateway](../gateway/) tells the Controller which AWS resources to create.

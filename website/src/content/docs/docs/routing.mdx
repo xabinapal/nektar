@@ -1,0 +1,73 @@
+---
+title: Routing
+description: Choose which networks learn the Service routes and how replies reach the clients. Reserve enough inside addresses for new peers and replacements.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+All Services on a gateway use the same Connect attachments and the same route tables. Decide which clients should have a route before you create the gateway. Use separate gateways and node pools for different groups of clients.
+
+## Select route tables
+
+In the [example network](../aws/), a request enters Transit Gateway from the client VPC. A reply enters it from a Connect attachment. These packets use different tables.
+
+| Associated attachment | Route to check |
+| --- | --- |
+| Client VPC | Requests to `10.250.0.10/32` through Connect |
+| Connect | Replies to `10.20.0.0/16` through the client attachment |
+
+With explicit routing, set `spec.aws.routeTables.association` to the reply table. Set `propagation` to the complete list of tables that should learn the Service routes. This example publishes to two groups of clients.
+
+export const tables = `spec:
+  aws:
+    routeTables:
+      association: tgw-rtb-00000000000000002
+      propagation:
+        - tgw-rtb-00000000000000003
+        - tgw-rtb-00000000000000004`;
+
+<Snippet label="YAML" code={tables} />
+
+All these tables must belong to the same transit gateway. Add the client routes to the reply table. Include the CIDRs of both groups in `spec.returnCIDRs`.
+
+Nektar manages these relationships only on its own Connect attachments. If it detects an extra propagation or the wrong association, it withdraws advertisements on that attachment while it repairs the settings. Other attachments can continue to serve traffic.
+
+## Keep the AWS defaults
+
+Omit the entire `routeTables` field to let AWS or your network team manage the relationships. Nektar checks each Connect attachment for one association and at least one enabled propagation. If either is missing, publication waits. Inspect `status.attachments` to see which tables AWS reports.
+
+Choose this option only when the default tables give the intended clients access. A route can make every listening port on an IP reachable. Use distinct IPs for Services with different access rules. Apply network policies and packet filters as well as routing controls.
+
+## Inside addresses
+
+The outside of a GRE tunnel uses the private node address and an address from the transit gateway CIDR block. The BGP neighbors use a separate `/29` **inside** the tunnel. Clients never send requests to those addresses.
+
+By default, the Controller allocates from `169.254.0.0/16`. It checks the peers on the transit gateway and the reservations in this cluster. The cluster, gateway, node and assignment generation determine where the search starts. The Controller checks each `/29` in turn, skipping occupied networks and [AWS reserved ranges](https://docs.aws.amazon.com/vpc/latest/tgw/tgw-connect.html).
+
+The Controller creates a `NektarAddressLease` to reserve the network. If AWS confirms a collision, the Controller checks the inventory again and selects another network.
+
+To limit a gateway to a particular range, set `spec.aws.insidePool` when you create it.
+
+export const pool = `spec:
+  aws:
+    insidePool: 169.254.100.0/25`;
+
+<Snippet label="YAML" code={pool} />
+
+This pool contains sixteen `/29` networks. Ten peers leave six networks for additions or replacements if all sixteen are free. The setting limits this gateway’s choices. Coordinate disjoint pools with other clusters and appliances on the same transit gateway.
+
+For example, in `169.254.100.0/29` the node uses `169.254.100.1`. AWS supplies the two neighbor addresses. Read them from `spec.gre.remoteAddresses` on the [tunnel](../tunnel/).
+
+## Return networks
+
+Each `spec.returnCIDRs` entry creates a route through GRE in the main routing table of each gateway node. It affects other traffic that uses the same lookup on that node. Include only the client prefixes that need the tunnel.
+
+A return route controls where replies go. To restrict who can connect, use [route tables and packet filters](../access/#separate-client-networks).
+
+Use disjoint IPv4 prefixes. Exclude the node VPC, Pod networks, the inside pool and transit gateway CIDR blocks. Check for more specific routes and policy routing rules on the nodes. A more specific route can send replies to another device.
+
+## Packet size
+
+The Agent uses the smaller of the underlying interface MTU and 8,500 bytes. It subtracts 24 bytes for the outer IPv4 and GRE headers. A 1,500-byte interface gives an inner MTU of 1,476 bytes. A smaller link elsewhere can reduce this limit.
+
+Check `status.mtu` on each tunnel. Test large responses as well as small requests. Permit the ICMP feedback that path MTU discovery needs. If you limit the TCP maximum segment size on a router, base the limit on the complete path. The Agent leaves host firewall rules unchanged.

@@ -3,6 +3,7 @@ import bee from "../assets/brand/bee.svg?url";
 import combRight from "../assets/brand/comb-right.svg?url";
 import GitHub from "../assets/brand/github.svg";
 import pool from "../assets/brand/pool.svg?url";
+import gateway from "../assets/brand/transit-gateway.svg?url";
 import CtaLink from "../components/site/CtaLink.astro";
 import PacketRoute from "../components/site/PacketRoute.astro";
 import Site from "../layouts/Site.astro";
@@ -95,15 +96,59 @@ import "../styles/home.css";
     </svg>
   </section>
   <PacketRoute />
+  <section class="publish" aria-labelledby="publish-title">
+    <div class="wrap publish-inner">
+      <div>
+        <h2 id="publish-title">One gateway for many Services</h2>
+        <p>
+          Reserve a block of private IPs for the Services you want to share.
+          Route that block to Transit Gateway from each client VPC.
+        </p>
+        <p>
+          When you publish a new Service through Nektar, Cilium announces its IP
+          to Transit Gateway. The routes in your client VPCs stay the same.
+        </p>
+        <CtaLink to="/why/" label="Why Nektar?" class="button honey" />
+      </div>
+      <div class="destinations">
+        <div>
+          <img src={gateway} width="162" height="146" alt="AWS Transit Gateway">
+          <h3>VPC route</h3>
+          <code>10.250.0.0/24</code>
+        </div>
+        <svg
+          viewBox="0 0 100 180"
+          preserveAspectRatio="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M0 90C56 90 40 0 100 0M0 90H100M0 90C56 90 40 180 100 180"
+            fill="none"
+            stroke="var(--deep)"
+            stroke-width="4"
+            stroke-dasharray="7 11"
+            stroke-linecap="round"
+            vector-effect="non-scaling-stroke"
+          />
+        </svg>
+        <ul aria-label="Service IPs">
+          <li>10.250.0.10</li>
+          <li>10.250.0.11</li>
+          <li>10.250.0.12</li>
+        </ul>
+      </div>
+    </div>
+  </section>
   <section class="wrap setup" aria-labelledby="setup-title">
-    <h2 class="rays" id="setup-title">Inside the local trial</h2>
+    <h2 class="rays" id="setup-title">Manage the gateway with kubectl</h2>
     <p>
-      Use a kind cluster and a simulated Transit Gateway to send requests to a
-      Kubernetes service without an AWS account.
+      Select nodes and Services in one Kubernetes manifest. Nektar creates the
+      Connect attachments and keeps the AWS peers, GRE tunnels and Cilium
+      configuration in sync as your cluster changes.
     </p>
     <CtaLink
-      to="/docs/quick-start/"
-      label="Open the walkthrough"
+      to="/docs/gateway/#define-the-gateway"
+      label="See the manifest"
       class="button honey"
     />
   </section>

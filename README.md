@@ -12,6 +12,10 @@ multipath routing (ECMP).
 
 ## Get started
 
+- Follow the [Quick start](https://nektar.dvzr.io/docs/quick-start/) to send
+  TCP and UDP traffic through a local kind cluster without an AWS account.
+- Check the [AWS requirements](https://nektar.dvzr.io/docs/requirements/)
+  before you install Nektar.
 - Use the [documentation](https://nektar.dvzr.io/docs/) to configure a gateway,
   publish Services and verify connectivity.
 
@@ -26,7 +30,8 @@ make bootstrap
 make verify
 ```
 
-Run `make -C website dev` to preview
+See [Build from source](https://nektar.dvzr.io/docs/development/) for the
+Controller, Agent and simulator checks. Run `make -C website dev` to preview
 the [website](website/).
 
 ## License

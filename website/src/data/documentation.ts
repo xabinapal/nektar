@@ -7,16 +7,49 @@ export const sections = [
     items: ["docs", "docs/quick-start", "docs/architecture"],
   },
   {
+    label: "Install",
+    items: [
+      "docs/requirements",
+      "docs/aws",
+      "docs/cilium",
+      "docs/permissions",
+      "docs/install",
+    ],
+  },
+  {
     label: "Configure",
-    items: ["docs/gateway", "docs/services"],
+    items: ["docs/gateway", "docs/services", "docs/placement", "docs/routing"],
   },
   {
     label: "Operate",
-    items: ["docs/troubleshooting"],
+    items: [
+      "docs/verify",
+      "docs/monitor",
+      "docs/access",
+      "docs/troubleshooting",
+      "docs/recovery",
+      "docs/maintenance",
+    ],
   },
   {
     label: "Reference",
-    items: ["docs/tunnel"],
+    items: [
+      "docs/gateway-api",
+      "docs/tunnel",
+      "docs/leases",
+      "docs/helm",
+      "docs/glossary",
+    ],
+  },
+  {
+    label: "Development",
+    items: [
+      "docs/development",
+      "docs/first-test",
+      "docs/testing",
+      "docs/aws-acceptance",
+      "docs/releases",
+    ],
   },
 ];
 

@@ -1,29 +1,71 @@
 ---
 title: Architecture
-description: Nektar prepares the gateway nodes. Linux and Cilium handle the packets travelling between AWS and the cluster.
+description: Nektar configures paths between AWS and Kubernetes. Transit Gateway, Linux and Cilium forward the packets.
 ---
 
 import CtaLink from "../../../components/site/CtaLink.astro";
 
-## Controller and agent
+## One address, two paths
 
-In this example two nodes share the traffic for a service. Each node has a separate Connect peer.
+Consider a Service at `10.250.0.10`. Two gateway nodes can reach its Pods. Each node has a separate Connect peer. Cilium announces the same host route, `10.250.0.10/32`, on both nodes.
 
-1. The controller selects gateway nodes and manages Connect attachments and peers.
-2. It creates a [NektarTunnel](../tunnel/) assignment for each node.
-3. The node agent configures the GRE interface and return routes.
-4. Cilium advertises the service IP over BGP when the path is ready.
+Transit Gateway can use **equal-cost multipath routing (ECMP)** when it learns the same prefix with matching autonomous system numbers and AS paths. It selects a path for each flow. One large transfer can use a single path even when many short connections use both.
+
+## Why the Service uses LoadBalancer
+
+Kubernetes stores the address clients use in `status.loadBalancer.ingress`. In the [Service example](../services/), Cilium LB IPAM assigns this IP. The class `io.cilium/bgp-control-plane` selects Cilium. The example creates no AWS load balancer.
+
+Transit Gateway chooses the gateway node. Cilium on that node chooses the backend. A change to the set of ready Pods can leave the AWS routes unchanged. For example, with `externalTrafficPolicy: Cluster`, a gateway can send requests to a Pod on another node.
 
 ## Inbound traffic
 
-A client opens a connection to the service IP. Transit Gateway selects an equal-cost path and sends the packet through a GRE tunnel. Cilium chooses a backend for the request.
+1. A client in `10.20.0.0/16` sends a request to `10.250.0.10:8080`.
+2. The client VPC route sends the packet to Transit Gateway.
+3. Transit Gateway looks up the Service IP in the route table for the client attachment. It selects a Connect peer.
+4. The packet crosses that peer’s GRE tunnel to the gateway node. Linux removes the outer header.
+5. Cilium selects a ready endpoint for the Service and forwards the request. The [traffic policy](../services/#choose-a-traffic-policy) determines whether the endpoint can be on another node.
 
 ## Outbound traffic
 
-The pod responds to the client. A route on the gateway node points the reply back through the tunnel. Transit Gateway uses its route table to reach the client network.
+1. The Pod sends its reply. Cilium matches it to the request and restores the Service IP as the source address.
+2. The gateway node uses the route for `10.20.0.0/16` to send the reply through the tunnel.
+3. Transit Gateway consults the route table for the Connect attachment. It sends the reply to the client VPC.
 
-<CtaLink class="text-link" to="/#how" label="View the packet diagram" />
+Here, outbound traffic means the reply to a client request. Nektar installs routes for the client networks you specify. Leave other destinations on their existing routes.
 
-## What the simulator tests
+<CtaLink class="text-link" to="/#how" label="View both directions" />
 
-The [local trial](../quick-start/) pairs a router with a separate client. You can inspect the routes on the router and check the response the client receives.
+## Who manages each part?
+
+- **You** provide the transit gateway, the VPC transport attachment, the client routes and the Cilium installation. You specify which nodes and Services to use in a `NektarGateway`.
+- **The Controller** watches the Kubernetes resources. It selects gateway nodes, reserves addresses and manages AWS Connect resources. It also configures the Cilium BGP resources.
+- **The Agent** runs on each candidate node. It reads the [tunnel assignment](../tunnel/), creates the Linux tunnel and installs routes back to the client networks.
+- **Cilium** exchanges routes with AWS. It handles Service traffic and applies the network policies that you configure.
+
+The Controller runs as a Deployment. One replica leads reconciliation. The Agent runs as a DaemonSet. Only the Controller needs access to AWS.
+
+## Peers and sessions
+
+A Connect attachment uses an existing VPC attachment as its transport. A **Connect peer** provides one Generic Routing Encapsulation (GRE) tunnel between a node and Transit Gateway.
+
+Each tunnel carries application traffic and two Border Gateway Protocol (BGP) sessions. The sessions exchange routes with AWS.
+
+Nektar waits for both sessions before it publishes a new Service on a peer. If one session fails, the other can keep the existing route active. Two sessions on one peer still give you one path. For a second path, use a second peer on a different node.
+
+Multiple Services can share these peers. A [second Service](../services/#add-a-second-service) adds a route for its own IP. Adding a gateway **node** requires another peer. See [Node placement](../placement/) for the attachment count.
+
+## When a route appears
+
+1. The Controller checks the transit gateway, transport, route tables and node addresses.
+2. It creates a Connect attachment if needed. It reserves a separate `/29` network for each peer and asks AWS to create the peer.
+3. The Agent configures the tunnel and return routes. It checks that Cilium has attached to the tunnel interface.
+4. The Controller configures the two BGP neighbors. It checks the sessions, the Service IP and the ready endpoints.
+5. Cilium announces the selected Service IP. Transit Gateway can propagate the route to the client route tables.
+
+The Controller and Agent keep checking the configuration. Linux and Cilium handle the packets on the node.
+
+## When a path changes
+
+Removing a Service label can withdraw its route while the tunnels and sessions stay up. When you [move a gateway](../maintenance/#move-traffic-to-other-nodes), Nektar retires the old peers and releases their address reservations. If a node fails, its reservation can stay in place until you [confirm that the node cannot return](../recovery/#retire-a-permanently-lost-node).
+
+A path change can interrupt an existing connection. Check new connections separately. An established BGP session shows that two neighbors can exchange routes. A successful client request also checks the Service and the return path.

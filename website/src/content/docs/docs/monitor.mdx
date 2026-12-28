@@ -1,0 +1,83 @@
+---
+title: Monitor a gateway
+description: Use gateway conditions to find a change, tunnel status to check a node and Controller metrics to track recovery.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+Start with a request from a client network. It checks the route to the Service and the return path. A Pod can be `Running` before it is `Ready`. The Nektar readiness probe checks the Kubernetes cache. It cannot confirm delivery to a client.
+
+## Read the gateway status
+
+export const status = `kubectl get nektargateways -A
+kubectl -n apps get nektargateway private -o json | jq '
+  {current: (.metadata.generation == .status.observedGeneration),
+   conditions: [.status.conditions[]? | {type, status, reason, message}],
+   services: .status.services,
+   unavailable: .status.unavailableNodes}'`;
+
+<Snippet code={status} />
+
+First check `current`. If it is false, the status describes an earlier specification. Read the conditions in this order.
+
+1. `AssignmentsResolved` reports progress on node and peer assignments.
+2. `HostsObserved` reports the Agent observations for the desired nodes.
+3. When assignments are resolved, `ServiceCoverage` reports whether every selected Service has at least two configured paths. During reconciliation the condition can be `Unknown`.
+
+A gateway can have two healthy tunnels and a Service with one path. For example, a `Local` Service can have its only ready Pod on one gateway. Check each `status.services` entry before you move a Pod or node.
+
+## Check the observations
+
+export const observations = `kubectl get nektartunnels -o json | jq '
+  .items[] | {node: .spec.nodeRef.name, device: .status.interface,
+    time: .status.lastChecked, routes: .status.routes,
+    checks: [.status.conditions[]? | {type, status, reason}]}'
+kubectl -n apps get nektargateway private -o json | jq .status.bgp`;
+
+<Snippet code={observations} />
+
+The Agent refreshes `lastChecked` about every 30 seconds. The Controller treats an observation as stale if it is more than 90 seconds old or more than 30 seconds ahead of its clock. Check the node clocks and the Agent’s access to the Kubernetes API.
+
+## Interpret the BGP counts
+
+Compare `status.bgp` on the gateway with the neighbor addresses on each [tunnel](../tunnel/).
+
+- `established` lists the neighbors with a working session. Expect two per peer in normal operation.
+- `expectedIPv4` counts the distinct Service IPv4 addresses eligible on this node. Two neighbors for one address still give a count of one.
+- `routesMatched` is true when at least one session is up and every established neighbor reports the expected count. It can be true with one neighbor down.
+
+Cilium’s Kubernetes status can report zero routes while its live counters show the expected count. If `routesMatched` is false, compare the [live counters](../troubleshooting/#check-the-live-route-counts) with `expectedIPv4`. A count alone cannot identify a prefix. [Check the route table and send a client request](../verify/#3-check-both-route-tables) before you change the gateway.
+
+## Read Controller metrics
+
+The Controller that holds the leader lease records the gateway metrics. List the Controller Pods for the [example installation](../install/).
+
+<Snippet code="kubectl -n nektar-system get pods -l app.kubernetes.io/name=nektar-controller" />
+
+Replace `POD_NAME` with the name of a running Controller Pod. Start the port forward and leave it running.
+
+<Snippet code="kubectl -n nektar-system port-forward pod/POD_NAME 18080:8080" />
+
+In another terminal, check the leader and gateway metrics.
+
+<Snippet code="curl -fsS http://127.0.0.1:18080/metrics | grep -E '^(leader_election_master_status|nektar_)'" />
+
+The leader reports `leader_election_master_status{name="controller.nektar.dvzr.io"} 1`. If this line is missing or the value is `0`, press Ctrl+C in the first terminal and try another Pod.
+
+- `nektar_gateway_min_configured_paths` gives the lowest path count among selected Services. It is absent when assignments are unresolved or no Service matches.
+- `nektar_gateway_blocked` is `1` when assignments are unresolved for a reason other than normal provisioning (`Progressing`). Use the condition reason to find the cause.
+- `nektar_ec2_operations_total` counts SDK operations by `operation`. Internal SDK retries do not each add a new operation.
+- `nektar_assignment_recovery_seconds` is a histogram of time from unresolved to resolved assignments. It measures the Controller’s observation of recovery.
+
+For the two-node example, expect `nektar_gateway_blocked` to be `0` and `nektar_gateway_min_configured_paths` to be `2`. Both metrics have `namespace` and `gateway` labels. Press Ctrl+C in the first terminal to stop the port forward.
+
+## Find the logs
+
+export const logs = `kubectl -n nektar-system logs -l app.kubernetes.io/name=nektar-controller \\
+  --prefix --since=15m --tail=-1
+kubectl -n nektar-system logs -l app.kubernetes.io/name=nektar-agent \\
+  --prefix --since=15m --tail=-1`;
+
+<Snippet code={logs} />
+
+Compare the timestamps with `lastTransitionTime` in the gateway conditions. Keep the affected node name, peer ID, Service IP and first error together when you [troubleshoot](../troubleshooting/).

@@ -1,0 +1,69 @@
+---
+title: Releases
+description: Check the application images in a Helm chart. Download a binary and verify its checksum and build origin.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+The Controller and Agent share one version. The chart and website each have a separate release cycle. In [GitHub Releases](https://github.com/dvzrio/nektar/releases), **Latest** identifies the application.
+
+| Tag pattern | Contents |
+| --- | --- |
+| `vX.Y.Z` | Controller and Agent binaries and container images for Linux amd64 and arm64 |
+| `chart-vX.Y.Z` | Helm chart, including the CRDs |
+| `website-vX.Y.Z` | Website and documentation on GitHub Pages |
+
+## Choose the application version
+
+To see which images a new installation will use, inspect the latest stable chart.
+
+<Snippet code="helm show chart oci://ghcr.io/dvzrio/charts/nektar" />
+
+- `version` identifies the chart package.
+- `appVersion` supplies the default tag for `ghcr.io/dvzrio/nektar-controller` and `ghcr.io/dvzrio/nektar-agent`.
+
+A new application release leaves existing charts unchanged. A chart release can update templates or CRDs and keep the same application version. Use the [installation guide](../install/#download-the-chart) to inspect and install a single package.
+
+An explicit [image tag](../helm/#images) overrides `appVersion` for that program. Keep both programs on the same release. Before an [upgrade](../maintenance/#upgrade-nektar), compare the chart defaults with the images in your cluster.
+
+## Verify a download
+
+Each application binary has an SPDX software bill of materials (`.sbom.json`). The release includes a SHA-256 file for each binary and inventory. The chart release includes the chart archive and its checksum. Both releases include file attestations in `provenance.jsonl`.
+
+Use the [GitHub CLI](https://cli.github.com/manual/gh_release_download) in an empty directory. These commands download the Controller for Linux amd64 from the latest application release.
+
+export const download = `TAG=$(gh release view --repo dvzrio/nektar --json tagName --jq .tagName)
+VERSION=\${TAG#v}
+FILE="nektar-controller_\${VERSION}_linux_amd64"
+gh release download "$TAG" --repo dvzrio/nektar \\
+  --pattern "$FILE" --pattern "$FILE.sha256"
+sha256sum -c "$FILE.sha256"
+gh attestation verify "$FILE" --repo dvzrio/nektar`;
+
+<Snippet code={download} />
+
+On macOS, use `shasum -a 256 -c "$FILE.sha256"` for the checksum. Expect `OK`. The [attestation check](https://cli.github.com/manual/gh_attestation_verify) verifies that a workflow in `dvzrio/nektar` built the file.
+
+In the same terminal, verify the Agent image for that application release.
+
+<Snippet code='gh attestation verify "oci://ghcr.io/dvzrio/nektar-agent:$VERSION" --repo dvzrio/nektar' />
+
+## Check a release locally
+
+From the [source checkout](../development/), install jq, Helm 4 and Docker with Buildx. Enable Linux amd64 execution for the default image check.
+
+<Snippet code={`make release-check
+make release-image-check
+make chart`} />
+
+- `make release-check` validates the application release configuration.
+- `make release-image-check` runs `make release-snapshot`. It builds the Linux binaries, inventories and checksums in `dist/app/`. It packages the binaries in local images and checks the version of each program.
+- `make chart` checks the chart metadata, runs Helm lint, renders the templates and writes the package to `dist/charts/`.
+
+These commands keep all build outputs local. The simulator is a development tool and has no release.
+
+## Prepare a change
+
+Release Please maintains separate pull requests for the application, chart and website. When a chart change requires a new application version, set `appVersion` explicitly. Review the [values](../helm/), image tags and generated CRDs together. Check the [upgrade procedure](../maintenance/#upgrade-nektar) against the previous installation.
+
+For a website change, check the examples against the latest application and chart. Use the [development guide](../development/#work-on-the-website) to test the built pages before deployment.

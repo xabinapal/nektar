@@ -19,7 +19,7 @@ Any matching LoadBalancer Service can become reachable as soon as the paths are 
 
 ## Define the gateway
 
-Save the manifest as `gateway.yaml`. Use the AWS IDs and client prefix. Choose a local ASN different from the transit gateway ASN. You need a replacement gateway to change the AWS settings, ASN or return networks later.
+Save the manifest as `gateway.yaml`. Use the AWS IDs and client prefix from [Prepare AWS](../aws/). Choose a local ASN different from the transit gateway ASN. You need a [replacement gateway](../maintenance/#replace-a-gateway) to change the AWS settings, ASN or return networks later.
 
 export const gateway = `apiVersion: nektar.dvzr.io/v1alpha1
 kind: NektarGateway
@@ -56,7 +56,7 @@ spec:
 - `returnCIDRs` lists the client networks that the Agent routes through each tunnel. Keep the node and Pod networks outside these prefixes.
 - `placement` selects two nodes from the Agent pool. `services` selects Services in `apps`.
 
-The Controller allocates the inside networks automatically.
+The Controller allocates the inside networks automatically. See [Routing](../routing/) to choose a dedicated pool or use the AWS default tables.
 
 ## Apply the file
 

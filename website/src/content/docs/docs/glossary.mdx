@@ -1,0 +1,43 @@
+---
+title: Glossary
+description: Match the terms in Kubernetes, Cilium and the Amazon VPC console to the parts of a Nektar connection.
+---
+
+## Addresses
+
+- **Service IP** or **VIP**. The virtual IP address that a client uses. Nektar publishes IPv4 addresses from the LoadBalancer Service status. A cluster-internal `ClusterIP` has a different purpose.
+- **Host route**. A route to one IPv4 address. The suffix `/32` identifies one address, such as `10.250.0.10/32`.
+- **CIDR**. A network prefix written as an address and a prefix length. For example, `10.20.0.0/16` identifies the client network in this guide.
+- **Outer addresses**. The node IP and the AWS transit gateway IP that carry encapsulated packets between them.
+- **Inside addresses**. The addresses that the BGP neighbors use within a tunnel. Nektar reserves one `/29` for each peer.
+- **Return network**. A client prefix for which the Agent installs a route back through the tunnel.
+
+## AWS resources
+
+- **VPC**. A virtual private cloud. The examples use one VPC for the nodes and one for the client.
+- **Network Load Balancer (NLB)**. An AWS service that distributes connections to registered targets. A Kubernetes `LoadBalancer` Service can use a Cilium IP without creating an NLB.
+- **Transit gateway** or **TGW**. The AWS router that connects VPCs and other networks.
+- **Transport attachment**. The existing VPC attachment between the node VPC and the transit gateway. It carries GRE traffic.
+- **Connect attachment**. The AWS connection that Nektar creates on the transport. Each can hold up to four Connect peers.
+- **Connect peer**. An AWS resource that represents one GRE tunnel and two BGP sessions. A Nektar gateway node uses one peer.
+- **Association**. The route table that Transit Gateway consults when traffic arrives from an attachment.
+- **Propagation**. The addition of routes from an attachment to one or more transit gateway route tables.
+
+## Routing
+
+- **GRE**. Generic Routing Encapsulation. It carries the original IP packet inside another IP packet between the tunnel endpoints.
+- **BGP**. Border Gateway Protocol. Cilium and AWS use BGP sessions to exchange routes.
+- **ASN**. Autonomous system number. The local ASN identifies the cluster side of the BGP session. The remote ASN identifies the transit gateway side.
+- **Advertisement**. A BGP announcement that a prefix is reachable. A withdrawal removes that announcement.
+- **ECMP**. Equal-cost multipath routing. Transit Gateway can select one of several equivalent paths for a flow.
+- **Flow**. Packets that belong to one conversation, such as a TCP connection. Two requests on the same connection can use the same path.
+- **MTU**. Maximum transmission unit. It limits the size of an IP packet on an interface. The outer IP and GRE headers use part of that space.
+
+## Kubernetes resources
+
+- **Gateway**. The namespaced [NektarGateway](../gateway-api/) object. It identifies the connection, the nodes, the return routes to client networks and the Services to publish.
+- **Gateway node**. A cluster node that the Controller selects to host a Connect peer.
+- **Tunnel**. A [NektarTunnel](../tunnel/) object assigns the GRE configuration to one Agent. The Agent reports the actual host state on the same object.
+- **Address lease**. A [NektarAddressLease](../leases/) object reserves a `/29` while a peer uses it.
+- **EndpointSlice**. A Kubernetes object that lists backend addresses and readiness for a Service.
+- **LB IPAM**. Cilium LoadBalancer IP Address Management. It assigns IP addresses to Services. BGP advertises the assigned addresses.

@@ -1,35 +1,114 @@
 ---
 title: Troubleshooting
-description: Check the local cluster, the tunnel and the service separately to find where a request stops.
+description: Start with the gateway status, then check the node, AWS route and client.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
 
-## Cluster or resources missing
+The commands use gateway `apps/private` and Service `apps/echo`. For the local Quick start, go to [Local cluster](#local-cluster).
 
-Start with the lab’s own kubeconfig. Check which nodes are ready and whether the operator pods are running.
+export const inspect = `kubectl -n apps describe nektargateway private
+kubectl get nektartunnels,nektaraddressleases
+kubectl -n nektar-system get pods -o wide`;
+
+<Snippet code={inspect} />
+
+Compare `status.observedGeneration` with `metadata.generation`. If they differ, check the [Controller logs and leader](../monitor/). If they match, use the condition reason below.
+
+## No gateway nodes
+
+**The Agent DaemonSet has no Pods.** Check the Helm node selector against the actual labels. Check taints and tolerations. For a Pending Pod, run `kubectl -n nektar-system describe pod` with its name. Look for an occupied host port or a missing Cilium device directory.
+
+**PlacementBlocked.** Verify that the Agent and gateway selectors match the same nodes. Check that the nodes are Ready and have unique internal IPv4 addresses. A cordoned node cannot take a new assignment. Check for reservations from another gateway. With `Fixed`, count the requested replicas. If you omitted `replicas`, you need three nodes. With `All`, you need at least two.
+
+**NodeUnavailable.** Check `status.unavailableNodes`, the Node UID and the time of the last Agent observation. Restore the Agent or node first. Use [Recovery](../recovery/) for a permanent loss.
+
+## AWS creation stops
+
+- **Progressing** means the Controller is waiting for AWS or an assignment change. Check the attachment and each peer separately. One peer can be available while another is pending.
+- **AWSAccessDenied** means EC2 rejected an operation. Check the Controller role, Region, cluster UID and the action and resource in CloudTrail. For `CreateTransitGatewayConnect`, check the [separate grant on the transport](../permissions/#create-the-permissions-policy).
+- **AWSRateLimited** means EC2 throttled the call. The Controller increases the interval before the next attempt. Check the EC2 operation counters.
+- **CapacityBlocked** means a quota or the free inside address range limits the assignment. Count leases and live peers, including reservations for lost nodes.
+- **AWSInvalidParameter** means EC2 rejected an input. Compare the AWS request with the current resource IDs, CIDRs and ASNs.
+- **InventoryUnavailable** covers other reconciliation failures. Read the [Controller log](../monitor/#find-the-logs) for the cause. Check AWS API access, ownership of the transport and each node’s primary IPv4 address. If you see `eBGP requires different ASNs`, [replace the gateway](../maintenance/#replace-a-gateway) with a different local ASN.
+- **CreateUnconfirmed** or **OwnershipConflict** requires an [ownership check](../recovery/#unconfirmed-aws-resources) before you intervene.
+
+## Routing settings fail
+
+**InvalidRouteTables.** Check the table IDs against the transit gateway ID. With default routing, check that each Connect attachment has an association and a propagation. With explicit routing, check the permissions on the old and new tables.
+
+**InvalidReturnNetworks.** Compare every client prefix with the node addresses, the transit gateway blocks and the inside pool. Correct the plan with a [replacement gateway](../maintenance/#replace-a-gateway) if an immutable setting is wrong.
+
+## A tunnel has no traffic
+
+<Snippet code="kubectl get nektartunnels -o yaml" />
+
+Look at the [tunnel conditions](../tunnel/#host-observations) for the affected node.
+
+- **Configuring** means the Agent is applying the settings. For **HostUnavailable**, check the Agent logs, Linux GRE support and `NET_ADMIN`.
+- **DeviceNotAttached** means the Agent cannot see both Cilium link pins. Check `nkt+` in the Cilium devices, TCX and the host mount. A working Pod IP and an unreachable Service IP are useful clues.
+- **ReversePathConflict** means a reverse route uses an unexpected interface under strict filtering. Check the client source address and routing policy.
+- **OwnershipConflict** means the host state conflicts with the assignment. Compare the link name, alias, local and remote addresses and existing routes. Keep unrelated links and routes intact.
+
+On the gateway node, inspect the actual device and the route back to the client.
+
+<Snippet code={`ip -d link show type gre
+ip -4 rule show
+ip -4 route show table main proto 197
+ip -4 route get 10.20.0.35`} />
+
+The lookup should use the `nkt` device from `status.interface`. A more specific route or a policy rule can override the main table.
+
+## BGP stays down
+
+<Snippet code={`kubectl get ciliumbgpclusterconfigs,ciliumbgppeerconfigs
+kubectl get ciliumbgpnodeconfigs -o yaml
+kubectl get ciliumbgpadvertisements -o yaml`} />
+
+For **BGPConflict**, check that each `kubernetes.io/hostname` label is unique and no other BGP configuration selects the node. Compare the owner references with the Nektar reservation. Keep Cilium’s generated node configuration under Cilium control.
+
+For **WaitingForBGP**, check IP protocol 47, the VPC route to the transit gateway CIDR and TCP 179 inside GRE. Compare the local and remote ASNs and both neighbor addresses with AWS. A new Service needs both sessions on the peer.
+
+## A Service has too few paths
+
+- **InvalidServiceSelector** or **NoServices**. Check the namespace, Service labels, type and `loadBalancerClass`. The selector needs a `matchLabels` entry.
+- **WaitingForIPv4**. Inspect the Cilium address pool, its selector, free addresses and any pool conflict.
+- **NoReadyEndpoints**. Check the Pod readiness probe and the IPv4 EndpointSlices. Look for an empty slice, terminating endpoints or a slice that still belongs to a deleted Service.
+- **NoEligibleGateway**. Check for a ready local endpoint on a candidate node. The Controller keeps the gateway selector that you set.
+- **PlacementPending**. Inspect `status.pendingPlacement`. The Controller checks that the preferred set stays stable before it moves a peer.
+- **InsufficientPlacementCapacity**. Local endpoints exist on candidates outside the selected set. Increase the replica count, use `All` or move the endpoints.
+- **SinglePath**. Find the missing local endpoint or failed peer. For two local paths, place ready endpoints on two selected nodes.
+- **Reconciling**. Check `AssignmentsResolved` first. A working path can remain in service while the gateway waits.
+
+## Routes exist but requests fail
+
+[Check the request and reply tables](../verify/#3-check-both-route-tables) separately. Verify the client subnet route and packet filters. Check the Service port, target port and any Cilium settings that restrict Service traffic to particular nodes.
+
+If only large replies fail, compare the effective [packet size](../routing/#packet-size) along both paths. A small successful request can hide an MTU problem.
+
+After a route table change, AWS can report `associated` before forwarding resumes. Check the propagated Service route, then try a new connection from the client.
+
+## Check the live route counts
+
+If `routesMatched` stays false or deletion stops at **WaitingForRoutes**, check the Cilium counters. From the Controller node, substitute the internal IP of the affected gateway node.
+
+export const counters = `curl -fsS http://10.10.0.52:9962/metrics | \\
+  grep '^cilium_bgp_control_plane_advertised_routes{'`;
+
+<Snippet code={counters} />
+
+Find the two IPv4 rows for the neighbor addresses on that tunnel. For a Service with one IP, each row should show `1` when that is the only address the node advertises. For two distinct addresses, expect `2` per neighbor. Check [the installed prefix](../verify/#3-check-both-route-tables) separately.
+
+## Deletion or replacement stops
+
+For **WaitingForRoutes**, restore both sessions and access to the metrics endpoint. Before it retires a working path, the Controller checks the live counts on the replacement nodes. After withdrawal, it waits for zero advertised routes on both neighbors of the retiring peer.
+
+For **DisruptionRequired**, review the [recovery options](../recovery/#permit-a-disruptive-replacement). If a **Draining** gateway stalls, check the tunnel’s `HostStateRemoved` condition. A route or address that Nektar does not own can block removal.
+
+## Local cluster
 
 <Snippet code={`make dev-status
-kubectl --kubeconfig .local/kubeconfig get nodes`} />
+kubectl --kubeconfig .local/kubeconfig get nodes
+kubectl --kubeconfig .local/kubeconfig get service echo`} />
 
-## Tunnel stays pending
-
-Look at the gateway conditions and the node assignments while the example is running.
-
-<Snippet code={`kubectl --kubeconfig .local/kubeconfig get nektargateways -A
-kubectl --kubeconfig .local/kubeconfig get nektartunnels`} />
-
-Compare the gateway’s node selection with the [tunnel assignment](../tunnel/#assignment).
-
-## Ready tunnel, failed request
-
-A configured interface is only one part of the path. Check that the service has an address and at least one ready endpoint.
-
-<Snippet code={`kubectl --kubeconfig .local/kubeconfig get services -A
-kubectl --kubeconfig .local/kubeconfig get endpointslices -A`} />
-
-Then compare the routes advertised by Cilium with the paths the client can use.
-
-## Start over
-
-If you need to rebuild the disposable lab, follow the [cleanup steps](../quick-start/#clean-up) before starting again.
+The local example uses `default/lab`, `default/echo` and `198.51.100.10`. A successful `make test-kind` removes the gateway and the simulator. The Service remains. If the run stopped partway through, record the first error. Use [Clean up](../quick-start/#clean-up) before you recreate the cluster.

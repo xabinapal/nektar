@@ -1,0 +1,81 @@
+---
+title: Prepare AWS
+description: Connect the node VPC and the client network to the same transit gateway. Set up separate routes for requests and replies.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+This example uses a client in a second VPC. The client sends HTTP requests to a Kubernetes Service. You can use another network that connects to the transit gateway if it has the same routes.
+
+## Plan the addresses
+
+| Address range | Use |
+| --- | --- |
+| `10.10.0.0/16` | Node VPC. Use the private addresses of the gateway nodes. |
+| `10.20.0.0/16` | Client VPC. The client uses `10.20.0.35`. |
+| `10.30.0.0/24` | Transit gateway. AWS allocates the GRE endpoints from this block. |
+| `10.250.0.0/24` | Service addresses. The example uses `10.250.0.10`. |
+| `169.254.0.0/16` | Inside addresses. Each Connect peer needs one `/29`. |
+
+Use disjoint ranges. Keep the Service addresses separate from VPC, Pod, Kubernetes ClusterIP and client ranges. The inside addresses stay within the tunnels.
+
+The transit gateway and the gateway nodes must have **different** autonomous system numbers (ASNs). The example uses `64512` on Transit Gateway and `65010` on all gateway nodes. To use [equal-cost paths](https://docs.aws.amazon.com/vpc/latest/tgw/tgw-connect.html), have each node announce the same prefix with the same ASN and AS path.
+
+## Check the transport
+
+In the Amazon VPC console, open **Transit gateways**. Select the transit gateway. Check that it has an IPv4 CIDR block and that its state is `available`.
+
+Under **Transit gateway attachments**, find the VPC attachment for the node VPC. Select an attachment subnet in each Availability Zone where gateway nodes run. Check the [AWS VPC attachment requirements](https://docs.aws.amazon.com/vpc/latest/tgw/tgw-vpc-attachments.html). Repeat the zone check for the client VPC.
+
+Use the IDs from the console in these commands. Replace the example Region and IDs throughout the guide.
+
+export const checkTransport = `export AWS_REGION=eu-west-3
+TGW=tgw-0123456789abcdef0
+TRANSPORT=tgw-attach-0123456789abcdef0
+aws ec2 describe-transit-gateways \\
+  --transit-gateway-ids "$TGW" \\
+  --query 'TransitGateways[].{Owner:OwnerId,State:State,Options:Options}'
+aws ec2 describe-transit-gateway-vpc-attachments \\
+  --transit-gateway-attachment-ids "$TRANSPORT" \\
+  --query 'TransitGatewayVpcAttachments[]'`;
+
+<Snippet code={checkTransport} />
+
+Check these fields before you proceed.
+
+- `State` is `available` on both resources.
+- `TransitGatewayId` on the attachment matches `TGW`. Its `VpcId` identifies the node VPC.
+- `VpcOwnerId` on the attachment matches `Owner` from the transit gateway query.
+
+Use the VPC attachment ID as `transportAttachmentID`. Nektar creates a separate Connect attachment on this transport.
+
+## Add the VPC routes
+
+In **Route tables**, check the tables that apply to the actual node and client subnets. Add these routes if they are absent.
+
+| Subnets | Destination via Transit Gateway |
+| --- | --- |
+| Gateway nodes | `10.30.0.0/24` |
+| Clients | `10.250.0.0/24` |
+
+The first route carries the outer GRE packets. The second sends Service requests from the client to Transit Gateway. On a gateway node, the Agent installs the route for `10.20.0.0/16` through the tunnel.
+
+## Set up the transit gateway tables
+
+A transit gateway uses the table **associated** with the attachment where a packet arrives. **Propagation** adds routes from an attachment to a table. Use the [AWS routing rules](https://docs.aws.amazon.com/vpc/latest/tgw/how-transit-gateways-work.html) to check both directions.
+
+1. In **Transit gateway route tables**, select or create a table for requests. The example uses `tgw-rtb-00000000000000003`. Associate the **client VPC attachment** with this table.
+2. Select or create a table for replies. The example uses `tgw-rtb-00000000000000002`. Enable propagation from the **client VPC attachment** into this table.
+3. In the reply table, look for the active route `10.20.0.0/16` through the client attachment. Keep the existing transport attachment associated with the table for its own VPC traffic.
+4. Record both table IDs. In the [gateway](../gateway/), set `association` to the reply table and `propagation` to the request table.
+5. If another network must stay isolated, record the table associated with its attachment. The [isolation check](../verify/#3-check-both-route-tables) uses `tgw-rtb-00000000000000005`. Leave that table out of `propagation`.
+
+Nektar applies these settings to each Connect attachment it creates. When Cilium announces the Service, the request table learns `10.250.0.10/32` through Connect.
+
+Changing the association of an existing attachment affects all traffic that enters through it. Preserve the routes that the other clients use. For a shared table or multiple client groups, see [Routing](../routing/).
+
+## Check packet filters
+
+Allow GRE from `10.30.0.0/24` in the security groups on the gateway nodes. Check the outbound rules and both directions of any network ACL. The client must be able to send requests to `10.250.0.10:8080` and receive replies.
+
+Continue with [Configure Cilium](../cilium/).

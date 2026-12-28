@@ -1,0 +1,67 @@
+---
+title: Helm values
+description: The chart installs the Controller, the Agent, their Kubernetes permissions and the Nektar API. Use a values file to set the options for this cluster.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+To inspect the latest chart defaults, run this command.
+
+<Snippet code="helm show values oci://ghcr.io/dvzrio/charts/nektar" />
+
+For a chart you have already [downloaded](../install/#download-the-chart), use `helm show values "$CHART"`. An installed release can have different values. See [Inspect an installation](#inspect-an-installation).
+
+## Controller
+
+- `controller.replicas` sets the number of Controller Pods. The default is `2`. The minimum is `1`.
+- `controller.serviceAccount.annotations` sets string annotations for [workload identity](../permissions/). The default is an empty map.
+- `controller.env` adds Kubernetes environment variables. Set `AWS_REGION` here. The default is an empty list.
+- `controller.image.repository` defaults to `ghcr.io/dvzrio/nektar-controller`.
+- `controller.image.tag` overrides the application version. The default is an empty string.
+
+One replica holds the leader lease. Each replica needs its own node for host TCP `9082`. The Controller also binds `127.0.0.1:8080` on that node for metrics. With multiple replicas, the chart sets `minAvailable: 1` in a PodDisruptionBudget.
+
+The chart sets `AGENT_NODE_SELECTOR` from `agent.nodeSelector`. Set the selector in one place. Leave this environment variable to the chart.
+
+## Agent
+
+- `agent.nodeSelector` requires at least one node label. All labels must match. The default selects `nektar.dvzr.io/gateway-candidate=true`.
+- `agent.tolerations` adds Kubernetes tolerations for the Agent DaemonSet. The default is an empty list.
+- `agent.image.repository` defaults to `ghcr.io/dvzrio/nektar-agent`.
+- `agent.image.tag` overrides the application version. The default is an empty string.
+
+Each Agent needs host TCP `9081`. The chart sets `NODE_NAME` from the Pod’s assigned node. The Controller intersects the Agent selector with each [gateway selector](../placement/).
+
+## Dedicated nodes
+
+The following example permits the Agent to run on nodes with the taint `dedicated=network:NoSchedule`. The label still controls which nodes receive the Agent. A toleration alone does not select a node.
+
+export const tolerations = `agent:
+  nodeSelector:
+    nektar.dvzr.io/gateway-candidate: "true"
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: network
+      effect: NoSchedule`;
+
+<Snippet label="YAML" code={tolerations} />
+
+Ensure that Cilium also runs on these nodes. Keep schedulable nodes available for the Controller.
+
+## Images
+
+`imagePullPolicy` applies to both workloads. The default is `IfNotPresent`. The other options are `Always` and `Never`. Use `Never` only when all required images are already on the nodes.
+
+When you use an internal registry, change both repository names. Keep the two image tags on the same application version. Empty tags use the application version in the chart even if the chart has a different version.
+
+## Inspect an installation
+
+export const inspect = `helm -n nektar-system list
+helm -n nektar-system get values nektar --all
+kubectl -n nektar-system get deployment/nektar-controller daemonset/nektar-agent \\
+  -o 'custom-columns=WORKLOAD:.metadata.name,IMAGE:.spec.template.spec.containers[*].image'`;
+
+<Snippet code={inspect} />
+
+The release name supplies the prefix for both workload names and service accounts. If you use another name, update your IAM trust policy and your kubectl commands.

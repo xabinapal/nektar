@@ -1,0 +1,119 @@
+---
+title: AWS acceptance tests
+description: Test the current checkout against AWS Transit Gateway Connect. Use a Kubernetes cluster on EC2 or Amazon EKS. Check both forwarding paths and remove the lab after the test.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+**AWS charges for the resources in a live lab.** Run the tests from your machine in a dedicated test account. Use one lab per account and Region. The [local tests](../testing/) cover node placement and Service selection without using AWS.
+
+## Check the test code offline
+
+Install uv, Python 3.15 or later, Helm 4, kubectl, OpenSSL and GNU coreutils. Use a local shell with `CI` and `GITHUB_ACTIONS` unset. The offline tests call the same entry point as the live commands. Run this command from the repository root.
+
+<Snippet code="make acceptance-check" />
+
+The command checks formatting, runs Ruff and tests the Python code against local AWS service models. It needs no credentials.
+
+## Prepare a live run
+
+Use macOS or Linux. Install Make, Git, jq and Docker with Buildx. Docker must support API 1.48 or later and run Linux amd64 images. Install the AWS CLI v2 for the identity check and for EKS.
+
+Choose a commercial AWS Region with two available zones and room for two VPCs, a transit gateway and its attachments. For EKS, check that Kubernetes 1.36 is available.
+
+### Set the account and address
+
+Set your [AWS credentials](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-envvars.html) in the shell. For a temporary session, set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Keep the session valid through cleanup.
+
+Set `AWS_REGION` to your test Region. Replace the example account number with the 12 digits of the intended account. Enter the public IPv4 address that AWS sees for this machine, without a network mask.
+
+<Snippet code={`export AWS_REGION=eu-west-3
+export ACCEPTANCE_ACCOUNT=123456789012
+printf 'Public IPv4 address of this machine? '
+read -r ACCEPTANCE_RUNNER_IP
+export ACCEPTANCE_RUNNER_IP
+aws sts get-caller-identity
+make acceptance-list`} />
+
+Check the account and the identity. The test compares the account number with STS. It limits public access to the Kubernetes API to your address. If `acceptance-list` prints a run ID, [remove the previous lab](#remove-the-lab) before you start another one.
+
+### Grant the test identity access
+
+The identity that starts the test manages the lab. The [Controller policy](../permissions/) covers only the Connect operations inside that lab.
+
+- **Network and compute.** Allow the identity to create, tag, inspect and remove VPCs, subnets, internet gateways, routes, security groups, instances, volumes and Transit Gateway resources. Include route searches, Connect peer cleanup and deletion of detached Cilium network interfaces for the run.
+- **Systems Manager.** Allow reads of the public image parameters, instance discovery, Run Command, command results and command cancellation. Restrict access to command history. The kubeadm setup uses a temporary join token.
+- **IAM.** Allow management of the `nektar-*` test roles, policies, instance profiles and profile membership. Permit the test identity to pass the client and node roles to EC2 and to assume the Controller role. For EKS, allow it to pass the cluster role to EKS.
+- **EKS.** Allow management of the cluster, managed node group, launch template and CoreDNS add-on.
+
+The test creates and removes its roles and profiles. Limit managed policy attachments to the [policies for each role](https://github.com/dvzrio/nektar/blob/main/tests/acceptance/iam.py). If you delegate role creation, enforce an [IAM permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html) in the caller policy. Set `ACCEPTANCE_BOUNDARY` to the same policy ARN.
+
+## Choose a run
+
+Use the full run to check worker replacement. Use an interactive run to inspect the cluster or test several builds in one lab.
+
+### Full run
+
+Choose `kubeadm` or `eks`. This command **terminates and replaces one worker** during the test. It attempts to remove the lab when the run ends, including after a failure.
+
+<Snippet code="make acceptance PLATFORM=kubeadm" />
+
+For Amazon EKS, use `make acceptance PLATFORM=eks`. To test an upgrade, set `PREVIOUS_TAG` to a tag shared by local Linux amd64 images of `nektar-controller` and `nektar-agent`. Use images that work with the current chart. The test checks the previous version before it upgrades to the checkout.
+
+### Interactive run
+
+Set `PLATFORM` to the platform you want when you start the lab. Wait for the `ready` event.
+
+<Snippet code={`make acceptance-up PLATFORM=eks
+make acceptance-status
+make acceptance-test`} />
+
+`acceptance-test` uses the installed version and keeps both workers. To try a change in the same lab, rebuild and install it, then repeat the test.
+
+<Snippet code={`make acceptance-deploy
+make acceptance-test`} />
+
+The Controller uses a one-hour AWS session. To renew it, use `make acceptance-renew` with the original identity. This command updates the Controller Secret and restarts the Controller Pods. If your shell credentials expire, refresh them first. The kubeadm client certificate lasts one day.
+
+**An interactive lab stays up until you remove it.** You can [tear it down](#remove-the-lab) at any time.
+
+## Follow the run in AWS
+
+The first field on each event line is the run ID. In the AWS console, select the same Region. Use the tag `nektar.dvzr.io/run` and the name prefix `nektar-` followed by the run ID to find the test resources.
+
+1. In **VPC**, find the transit gateway, the node VPC (`10.10.0.0/16`) and the client VPC (`10.20.0.0/16`). Each VPC has an attachment. The transit gateway uses `10.30.0.0/24` for GRE.
+2. In **EC2**, find the client and the two workers. Check the Availability Zone of each worker. For kubeadm, look for a third cluster instance that runs the control plane. For EKS, open **EKS** to see the cluster and managed node group.
+3. In **Systems Manager**, check the Run Command status for the client and workers. A short-lived Pod on each worker receives the local image archive. A command on the worker verifies the checksum and imports the images into containerd. You need no registry or S3 bucket for the build.
+4. In **VPC**, open the Connect attachment and its peers. Expect two peers and two BGP sessions per peer. The test allows up to 30 minutes for the initial routes and sessions.
+5. Check the transit gateway route tables. The allowed table must have `10.250.0.10/32`. The excluded table must have no route to that address. The return table must have `10.20.0.0/16`. The client stays on the allowed table.
+
+## Read the traffic results
+
+Look for `matched GRE flows`. Each worker must see matching requests and replies for both TCP and UDP. The test keeps traffic running while it changes one peer.
+
+| BGP change | Expected traffic |
+| --- | --- |
+| One session stops | Both workers carry new flows. |
+| Both sessions on one peer stop | Only the other worker carries new flows. |
+| Both sessions recover | Both workers carry new flows again. |
+
+Transit Gateway can take time to change forwarding after BGP changes. The test waits five minutes after the path goes away and another five minutes after it returns.
+
+A full run also keeps the echo Pod on the surviving worker. It confirms termination of the old worker before it approves release of its address lease. It imports the images on the replacement and checks both paths again.
+
+The event log is `.local/acceptance/<run-id>/events.jsonl`. To inspect startup diagnostics, replace `RUN_ID` with the run ID. Keep the kubeconfig and keys private.
+
+<Snippet code={`jq -r '.output // empty' .local/acceptance/RUN_ID/events.jsonl`} />
+
+## Remove the lab
+
+After an interactive run or incomplete cleanup, use the same account and Region. The harness can find the lab from the transit gateway tags even if you lose the local files.
+
+<Snippet code={`make acceptance-down
+make acceptance-list`} />
+
+Look for an empty `remaining` list and a successful exit. The second command should print nothing. After a full run, use `make acceptance-list` to check the automatic cleanup.
+
+In the console, check the VPCs, attachments, peers, route tables and transit gateway. Check for running instances, leftover volumes, network interfaces and an EKS cluster. In **IAM**, check the run’s roles and instance profiles.
+
+If cleanup fails, read the failed step in the event log. Refresh expired credentials and repeat `make acceptance-down` if the lab remains. An operator finalizer error can appear even when the fallback cleanup removed the AWS resources. Check the resource inventory and keep the error for investigation.

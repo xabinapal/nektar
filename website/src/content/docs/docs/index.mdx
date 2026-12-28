@@ -1,26 +1,45 @@
 ---
-title: Introduction
-description: Nektar connects Kubernetes services managed by Cilium to AWS Transit Gateway Connect.
+title: What is Nektar?
+description: Nektar is an open-source Kubernetes operator. It lets clients on private networks reach Kubernetes Services through AWS Transit Gateway Connect.
 ---
 
 import CtaLink from "../../../components/site/CtaLink.astro";
 
-## Why multiple paths?
+Clients connect to the private IPv4 address that Cilium assigns to a `LoadBalancer` Service. Run `kubectl get services` to find it under `EXTERNAL-IP`. Use `CLUSTER-IP` for traffic inside the cluster.
 
-A client in AWS can reach a Kubernetes service through more than one gateway node. Each eligible node advertises the same service IP through Cilium’s BGP control plane.
+Nektar sets up a tunnel on each gateway node. When you [add the gateway’s label](./services/#publish-the-address) to the Service, Cilium advertises its private IP through the tunnels. Transit Gateway can send new connections to different nodes. Clients keep using the same address when Pods move.
 
-Nektar manages the Connect peers and the GRE tunnels on the nodes. Transit Gateway can then spread new connections across the available paths.
+## Get started
 
-<CtaLink class="text-link" to="/#how" label="Follow a packet" />
+- **On your laptop**, follow the [Quick start](./quick-start/). Send traffic over two paths and see what happens when one fails. You need no AWS account.
+- **On AWS**, check the [requirements](./requirements/). The installation guides use a cluster in one VPC and a client in another.
+- **On a cluster with Nektar**, [publish a Service](./services/) or [diagnose a connection failure](./troubleshooting/).
+- **To contribute**, [build Nektar from source](./development/) and [write a Controller test](./first-test/).
 
-## Follow a local request
+For help choosing between Nektar and a load balancer, see [Why Nektar?](../why/).
 
-Start with a local kind cluster. The simulator stands in for Transit Gateway and a client sends a request to a sample service. You can follow the round trip without creating resources in AWS.
+## What you manage
 
-<CtaLink to="/docs/quick-start/" label="Quick start" class="button honey" />
+In the AWS example, a client connects to the `echo` Service at `10.250.0.10:8080`.
 
-## Explore the project
+| Who | Responsibility |
+| --- | --- |
+| Network team | Connect the VPCs to the transit gateway. Choose the [route tables](./aws/) for requests and replies. |
+| Cluster operator | Set up [Cilium](./cilium/) and [install Nektar](./install/). Choose the nodes that can accept traffic. |
+| Service owner | Give the Service an address and a ready endpoint. Add the label that the [gateway](./gateway/) selects. |
 
-- [Architecture](./architecture/) follows a request from a client to a pod and back.
-- [NektarTunnel](./tunnel/) shows the assignment a gateway node receives.
-- [Troubleshooting](./troubleshooting/) covers the checks between a ready tunnel and a working service.
+Several Services in one namespace can use the same gateway. They share its route tables. To reach different groups of clients, [plan separate gateways](./routing/).
+
+<CtaLink class="text-link" to="/docs/architecture/" label="Follow a request and its reply" />
+
+## Operate a gateway
+
+[Verify connectivity](./verify/) from the client network. Use [conditions and metrics](./monitor/) to find a missing path. Before you change nodes or remove a gateway, review the [maintenance procedure](./maintenance/).
+
+Use the [API reference](./gateway-api/) to check fields and defaults. The [glossary](./glossary/) explains the terms you see in Kubernetes and AWS.
+
+## Development
+
+Use the [code map](./development/#find-the-code) to find where a change belongs. The [local tests](./testing/) cover routing, node placement and failover. The [AWS acceptance tests](./aws-acceptance/) exercise Transit Gateway on EKS and kubeadm clusters.
+
+The docs follow the latest release. See [Releases](./releases/) to check which application version a chart installs.

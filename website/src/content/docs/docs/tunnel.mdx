@@ -1,51 +1,53 @@
 ---
 title: NektarTunnel
-description: Each NektarTunnel records the controller’s assignment for one gateway node.
+description: Each NektarTunnel gives the Agent one node assignment. Its status tells you which GRE device, routes and Cilium attachments the Agent observed.
 ---
 
 import ApiFields from "../../../components/site/ApiFields.astro";
 import Snippet from "../../../components/site/Snippet.astro";
 
-export const assignment = `apiVersion: nektar.dvzr.io/v1alpha1
-kind: NektarTunnel
-spec:
-  desiredState: Present
-  gatewayRef:
-    name: lab
-    namespace: default
-  returnCIDRs:
-    - 203.0.113.0/24
-  gre:
-    insideCIDR: 169.254.100.0/29`;
+A tunnel is a cluster resource in `nektar.dvzr.io/v1alpha1`. The Controller writes its specification. The Agent on the assigned node writes its status. To change a tunnel, change the [gateway](../gateway-api/) that owns the assignment.
 
-## Local example
+## Find the assignment
 
-This excerpt shows part of an example assignment in the local lab. The controller writes the resource when you configure a `NektarGateway`.
+export const inspect = `kubectl get nektartunnels
+kubectl get nektartunnels -o json | jq '
+  .items[] | select(.spec.gatewayRef.namespace == "apps"
+    and .spec.gatewayRef.name == "private") |
+  {name: .metadata.name, node: .spec.nodeRef.name,
+   peer: .spec.aws.connectPeerID, device: .status.interface}'`;
 
-<Snippet label="YAML" code={assignment} />
+<Snippet code={inspect} />
+
+Select a row by the node name or peer ID. Use `kubectl get nektartunnel NAME -o yaml` to see the complete object.
 
 ## Assignment
 
-<dl>
-  <dt><code>spec.nodeRef</code></dt>
-  <dd>Identifies the node that should configure this tunnel.</dd>
-  <dt><code>spec.gatewayRef</code></dt>
-  <dd>Identifies the gateway that owns the assignment.</dd>
-  <dt><code>spec.aws.connectPeerID</code></dt>
-  <dd>Links the node to its Transit Gateway Connect peer.</dd>
-</dl>
+- `spec.gatewayRef` and `spec.nodeRef` identify the gateway and node by name and UID. The gateway reference also contains the namespace. A new Node with the old name has a different UID.
+- `spec.assignmentGeneration` identifies this assignment. The Controller can assign the same node again with a new generation.
+- `spec.aws` contains the Connect attachment and peer IDs. `applianceOuterAddress` is the node address. `transitGatewayOuterAddress` is the AWS address at the other end of GRE.
+- `spec.gre` contains the inside CIDR, the local address and both AWS neighbor addresses. `spec.bgp` contains the local and remote ASNs.
+- `spec.returnCIDRs` lists the client prefixes. The Agent installs direct routes in the main IPv4 table with route protocol `197`.
 
-## Routing
+With `desiredState: Present`, the Agent maintains the device and routes. With `Absent`, the Agent removes the network state for this assignment.
 
-The tunnel uses a small inside network for BGP. The return prefixes in `spec.returnCIDRs` tell the node which client networks to reach through GRE.
+## Host observations
 
-## Inspect the status
+Check that `status.nodeUID` matches `spec.nodeRef.uid`, `status.assignmentGeneration` matches the assignment and `status.observedGeneration` matches `metadata.generation`. Check the time in `lastChecked`.
 
-While a gateway is active in the local lab, inspect the assignments and their host observations.
+- **HostObserved** with reason `Configured` means the Agent confirmed the GRE link and the specified routes.
+- **CiliumAttached** with reason `LinksObserved` means the Agent found both TCX link pins. It looks for `cil_from_netdev` and `cil_to_netdev` in the device’s `links` directory under `/sys/fs/bpf/cilium/devices`.
+- **HostStateRemoved** with reason `Removed` confirms cleanup for an absent assignment.
 
-<Snippet code="kubectl --kubeconfig .local/kubeconfig get nektartunnels -o yaml" />
+`interface` gives the Linux device name. `mtu` gives the configured inner MTU. `routes` lists the client networks. `rpFilter` reports the effective IPv4 reverse-path filter. The Agent leaves the kernel filter settings unchanged.
 
-Compare the reported interface and routes with the [traffic checks](../quick-start/#check-the-round-trip).
+A successful host check is one step in [verifying the whole path](../verify/). For a conflict or a missing device, see [Troubleshooting](../troubleshooting/#a-tunnel-has-no-traffic).
+
+## Cilium resources
+
+The Controller creates a `CiliumBGPClusterConfig` for the node’s unique hostname. Its two neighbors use a `CiliumBGPPeerConfig` with the tunnel as the source interface. The Controller configures IPv4 unicast on TCP `179`, an eBGP multihop value of `2`, a 5-second retry interval, a 10-second keepalive and a 30-second hold time.
+
+Cilium creates the `CiliumBGPNodeConfig` and reports its sessions. The Controller uses `CiliumBGPAdvertisement` to select the Service addresses to publish on this peer. The [address lease](../leases/) owns the Controller’s BGP resources.
 
 ## Field list
 

@@ -1,50 +1,77 @@
 ---
 title: Quick start
-description: Follow a request from a simulated Transit Gateway to a Kubernetes service on your machine.
+description: Send TCP and UDP requests to one Service IP through two gateway nodes. See which node takes the traffic when a path fails. You need no AWS account.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
 
+Run Kubernetes in Docker with [kind](https://kind.sigs.k8s.io/). The cluster runs Cilium and Nektar. A simulator handles the AWS API calls. A Linux router exchanges routes with Cilium and forwards the packets.
+
 ## Prepare your machine
 
-This example uses a disposable kind cluster. Start in the root of the Nektar checkout, next to the repository’s `Makefile`.
+Use macOS or Linux. Install Git, Make, curl, Go, Docker with Buildx, kubectl, Helm 4 and jq. The Go toolchain can download the version required by the release.
 
-Check your development tools and make sure Docker is running.
+<Snippet code={`go version
+docker info
+docker buildx version
+kubectl version --client
+helm version --short
+jq --version`} />
 
-<Snippet code={`command -v go make docker
-command -v kubectl helm jq
-docker info`} />
+Check that the Docker server runs Linux containers. Its kernel must support GRE and BPF. Allow several GiB for the images and build cache. Keep the network `203.0.113.0/24` available for the test client.
 
-<aside class="note"><strong>Before setup</strong> The lab uses a cluster named <code>nektar</code>. Check for an existing cluster with that name before starting.</aside>
+The example creates a kind cluster named `nektar` and two Docker networks, `nektar` and `nektar-clients`. Use a Docker environment where those names are free.
 
-## Create the cluster
+## Get the latest release
 
-Start the local environment from the repository root.
+Run these commands in the same terminal. They select the latest [application release](https://github.com/dvzrio/nektar/releases/latest).
+
+export const source = `TAG=$(curl -fsSL https://api.github.com/repos/dvzrio/nektar/releases/latest | jq -er .tag_name)
+git clone --branch "$TAG" --depth 1 https://github.com/dvzrio/nektar.git
+cd nektar
+git describe --tags --exact-match
+go version`;
+
+<Snippet code={source} />
+
+Check the release tag and the Go version. If you manage Go manually, install the version on the `go` line in `go.mod`. Run the remaining commands from this directory.
+
+## Start the cluster
 
 <Snippet code="make dev-up" />
 
-The default lab has two nodes. The first run downloads the cluster images, installs Cilium and loads the locally built Nektar components.
+This command creates two nodes, installs Cilium, builds the Nektar images and installs the Helm chart. It starts a router, a client and the example application, `echo`. The first run downloads the images and build tools.
 
-## Inspect the lab
+## Check the Service
 
-Check the nodes and operator pods. The local cluster uses its own kubeconfig in `.local/kubeconfig`.
+<Snippet code={`make dev-status
+kubectl --kubeconfig .local/kubeconfig get service echo`} />
 
-<Snippet code="make dev-status" />
+Look for two `Ready` nodes. For `echo`, check that `EXTERNAL-IP` is `198.51.100.10`. Cilium has assigned the IP. The list of Nektar gateways is still empty, so the router has no route to it yet.
 
-Wait for the pods to become ready before starting the traffic test.
-
-## Check the round trip
-
-The test creates a gateway against the simulator. A client on a separate network sends TCP and UDP traffic to a sample service.
+## Check both paths
 
 <Snippet code="make test-kind" />
 
-If a request times out, check the [service and its endpoints](../troubleshooting/#ready-tunnel-failed-request) before rebuilding the cluster.
+The test creates a gateway and two Connect peers. It checks recovery from several failures before it sends traffic. Look for lines that start with `tcp replies` and `udp replies`.
+
+The client sends 32 requests per protocol in each round. The router counts the replies on the two tunnels, `gre1` and `gre2`. Here are the TCP results from one run.
+
+| Test step | Replies on `gre1` | Replies on `gre2` |
+| --- | --- | --- |
+| Both paths available | 15 | 17 |
+| One BGP session down on the first peer | 15 | 17 |
+| Both sessions down on the first peer | 0 | 32 |
+| Both sessions restored | 22 | 10 |
+
+Your counts can differ. The important change is the third row. One BGP session can keep a path active. When the peer loses both sessions, all new requests use the other path. Check for the same change in the UDP counts.
+
+The test checks isolation across four routing tables. It then removes the gateway and simulator. The cluster and Service stay up. If the test stops, keep the first error and [inspect the local cluster](../troubleshooting/#local-cluster).
 
 ## Clean up
 
-When you’re finished, remove the disposable lab. This deletes the local cluster and its workloads.
+Delete the local cluster, the router, the client and the Docker networks that the example created.
 
 <Snippet code="make dev-down" />
 
-Read [Architecture](../architecture/) to follow a packet through the tunnel.
+Read [Architecture](../architecture/) to follow a packet through the tunnel. To test node selection with a larger cluster, see [Local tests](../testing/).

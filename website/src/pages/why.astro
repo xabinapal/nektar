@@ -10,7 +10,7 @@ import Site from "../layouts/Site.astro";
 <Site
   path="/why/"
   title="Why Nektar?"
-  description="See how a private Kubernetes service can use several gateway nodes while clients keep a single IP address."
+  description="Give private networks access to Kubernetes Services through AWS Transit Gateway. Publish new Services from Kubernetes and let Nektar manage the Connect infrastructure."
 >
   <div class="wrap why">
     <h1 class="rays">Why Nektar?</h1>
@@ -39,15 +39,16 @@ import Site from "../layouts/Site.astro";
         <image href={spark} x="482" y="347" width="15" height="20" />
       </svg>
       <div class="answer">
-        <h2>One IP, several paths</h2>
+        <h2>Use the network you already run</h2>
         <p>
-          If your VPCs already share an AWS Transit Gateway, you can reach a
-          private Kubernetes service without adding a dedicated load balancer.
+          Your company uses AWS Transit Gateway to connect VPCs, offices and
+          data centers. When you move an internal application to Kubernetes, its
+          clients can reach it over that same private network.
         </p>
         <p>
-          Nektar lets several gateway nodes advertise the same service IP.
-          Transit Gateway spreads new connections across those nodes, and Cilium
-          picks a ready pod.
+          Nektar connects your cluster to Transit Gateway. Cilium assigns a
+          private IP to your Kubernetes LoadBalancer Service. Clients use that
+          IP without a dedicated AWS load balancer.
         </p>
         <CtaLink
           to="/docs/quick-start/"
@@ -55,6 +56,70 @@ import Site from "../layouts/Site.astro";
           class="button honey"
         />
       </div>
+    </div>
+    <div class="explanation">
+      <h2>Publish a Service with a label</h2>
+      <p>
+        Your network team reserves a range of private IPs and routes it to
+        Transit Gateway from each client VPC. Your platform team sets up a
+        Nektar gateway in the application namespace and chooses a label.
+      </p>
+      <p>
+        The application team adds the label to a Service. Cilium advertises its
+        address to Transit Gateway. The team can publish the next Service
+        without asking for a route change in every client VPC.
+      </p>
+      <h2>Choose which networks learn the routes</h2>
+      <p>
+        Your operations team needs to reach monitoring Services from the office.
+        The office network and the development VPCs use separate route tables on
+        the same transit gateway.
+      </p>
+      <p>
+        Publish the monitoring routes to the office route table. The development
+        VPCs receive no monitoring routes from this gateway.
+      </p>
+      <h2>Keep Service IPs when you replace nodes</h2>
+      <p>
+        A cluster upgrade can replace every gateway node. Clients keep their
+        connection settings because the IP belongs to the Service.
+      </p>
+      <p>
+        You select the nodes in Kubernetes. Nektar manages the Connect
+        attachments in AWS. For each new gateway node, it creates a Connect
+        peer, sets up a GRE tunnel on Linux and configures BGP sessions in
+        Cilium.
+      </p>
+      <h2>Share one connection across applications</h2>
+      <p>
+        Each gateway node uses one Connect peer. You can publish more TCP and
+        UDP Services on that gateway without adding peers or attachments.
+      </p>
+      <p>
+        AWS supports{" "}
+        <a
+          href="https://docs.aws.amazon.com/vpc/latest/tgw/transit-gateway-quotas.html"
+          >four peers per Connect attachment</a
+        >. When you add a fifth gateway node, Nektar creates a second
+        attachment. AWS charges{" "}
+        <a href="https://aws.amazon.com/transit-gateway/pricing/"
+          >by the hour for each attachment</a
+        >.
+      </p>
+      <p>
+        For applications that need TLS termination or HTTP routing by hostname,
+        use the{" "}
+        <a
+          href="https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/"
+          >AWS Load Balancer Controller</a
+        >{" "}
+        in the same cluster.
+      </p>
+      <CtaLink
+        class="text-link"
+        to="/docs/requirements/"
+        label="Check your cluster and network"
+      />
     </div>
   </div>
 </Site>

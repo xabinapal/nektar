@@ -1,0 +1,89 @@
+---
+title: Configure Cilium
+description: Let Cilium handle Service traffic on GRE interfaces. Enable the BGP control plane, status reports and the route counters that Nektar reads.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+The Agent names each GRE interface with the prefix `nkt`. The interface has only a link-local address. Automatic device selection can miss it. In that case, the tunnel can carry packets to a Pod while requests to the Service IP time out.
+
+## Check the current installation
+
+<Snippet code={`helm -n kube-system get values cilium
+kubectl -n kube-system get configmap cilium-config -o yaml
+kubectl get ciliumbgpclusterconfigs -o yaml`} />
+
+Check which network devices Cilium already uses. On each type of gateway node, run `ip -4 route show default` to find the primary interface. Keep the existing devices when you add `nkt+`.
+
+Check that no other BGP cluster configuration selects these nodes. Check for a unique `kubernetes.io/hostname` label on each candidate. Nektar creates one [Cilium BGP configuration](https://docs.cilium.io/en/stable/network/bgp-control-plane/bgp-control-plane-configuration/) for each assignment.
+
+## Set the Helm values
+
+This example uses Cilium 1.20.6, the [AWS ENI allocator](https://docs.cilium.io/en/stable/network/concepts/ipam/eni/) and native routing. Replace `ens5` with the primary interface names on your nodes.
+
+export const values = `cluster:
+  name: platform-prod
+routingMode: native
+ipv4NativeRoutingCIDR: 10.10.0.0/16
+eni:
+  enabled: true
+ipam:
+  mode: eni
+kubeProxyReplacement: true
+k8sServiceHost: api.example.com
+k8sServicePort: 443
+devices:
+  - ens5
+  - nkt+
+bpf:
+  enableTCX: true
+bgpControlPlane:
+  enabled: true
+  statusReport:
+    enabled: true
+prometheus:
+  enabled: true`;
+
+<Snippet label="YAML" code={values} />
+
+On a new cluster, replace `platform-prod` with a name unique to your AWS account and Region. Cilium tags network interfaces with the cluster name. If two self-managed clusters share the default name, either can delete unused interfaces from the other.
+
+Configure the host network manager to ignore secondary interfaces that Cilium attaches to each node. DHCP on those interfaces can replace the addresses and routes that Cilium sets.
+
+Set `k8sServiceHost` to the API server address without `https://`. Use the actual API port. EKS uses `443`. The kubeadm example uses `6443`. Set `ipv4NativeRoutingCIDR` to the range that your network routes directly.
+
+On an existing cluster, merge the relevant settings into your Cilium values file. Retain the IP allocator, device names, cluster identity and other settings that your cluster needs. If you need to change the network provider or replace kube-proxy, follow the Cilium guides for [migration](https://docs.cilium.io/en/stable/installation/k8s-install-migration/) and [kube-proxy replacement](https://docs.cilium.io/en/stable/network/kubernetes/kubeproxy-free/) first.
+
+For a new installation, give the Cilium operator the EC2 permissions for the ENI allocator. Save the values as `cilium-values.yaml` and install Cilium.
+
+export const install = `helm upgrade --install cilium oci://quay.io/cilium/charts/cilium \\
+  --version 1.20.6 --namespace kube-system \\
+  --values cilium-values.yaml --wait`;
+
+<Snippet code={install} />
+
+For an existing cluster, apply the merged values with your usual installation tool. [Restart the affected Cilium Pods one node at a time](../maintenance/#upgrade-cilium). Follow the [Cilium installation guide](https://docs.cilium.io/en/stable/installation/k8s-install-helm/) for your platform.
+
+## Verify the settings
+
+export const check = `kubectl -n kube-system rollout status daemonset/cilium
+kubectl -n kube-system get configmap cilium-config -o json | jq '
+  .data | {
+    cluster: ."cluster-name",
+    devices,
+    routing: ."routing-mode",
+    replacement: ."kube-proxy-replacement",
+    tcx: ."enable-tcx",
+    bgp: ."enable-bgp-control-plane",
+    status: ."enable-bgp-control-plane-status-report",
+    metrics: ."prometheus-serve-addr"
+  }'
+kubectl api-resources --api-group=cilium.io`;
+
+<Snippet code={check} />
+
+Check the cluster name and confirm that `devices` includes the primary interfaces and `nkt+`. Expect `native` for routing, `true` for the four switches and `:9962` for metrics. Check that the v2 BGP resources and `CiliumLoadBalancerIPPool` are available.
+
+Cilium reports sessions through `CiliumBGPNodeConfig`. The Controller also reads live route counts from the Cilium metrics endpoint before it retires a path. You can use this endpoint without a Prometheus server.
+
+Continue with [AWS permissions](../permissions/).

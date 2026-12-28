@@ -1,0 +1,173 @@
+---
+title: AWS permissions
+description: Give the Controller a dedicated IAM role. Restrict its Connect resources to this cluster, its transport attachment and the selected route tables.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+Only the Controller calls the EC2 API. The Agent uses the Kubernetes API and the node network. Cilium has its own permissions for network interfaces.
+
+The Controller uses the AWS SDK credential chain. These steps use an [IAM role for a service account](https://docs.aws.amazon.com/eks/latest/userguide/associate-service-account-role.html) on EKS. For a self-managed cluster, use the same permissions with the workload identity provider for that cluster.
+
+## Identify the cluster
+
+Use the account and Region that own the transport. Replace the three attachment and table IDs with the values from [Prepare AWS](../aws/). Run the shell blocks in the same terminal.
+
+<Snippet code={`export AWS_REGION=eu-west-3
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+CLUSTER_UID=$(kubectl get namespace kube-system -o jsonpath='{.metadata.uid}')
+TRANSPORT=tgw-attach-0123456789abcdef0
+REPLIES=tgw-rtb-00000000000000002
+REQUESTS=tgw-rtb-00000000000000003
+EC2="arn:aws:ec2:\${AWS_REGION}:$ACCOUNT"
+echo "$ACCOUNT $AWS_REGION $CLUSTER_UID"`} />
+
+Check both IDs and the Region. Nektar uses the UID of the `kube-system` namespace as the cluster identity. A new cluster with the same name has a different UID.
+
+## Create the permissions policy
+
+This policy grants read access in one Region. It permits Connect creation on one transport. It permits route changes for tagged attachments and the two named tables. Use an additional route table ARN for each extra propagation target.
+
+export const policy = `cat > nektar-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeTransitGateways",
+        "ec2:DescribeTransitGatewayVpcAttachments",
+        "ec2:DescribeTransitGatewayRouteTables",
+        "ec2:DescribeTransitGatewayAttachments",
+        "ec2:DescribeTransitGatewayConnects",
+        "ec2:DescribeTransitGatewayConnectPeers",
+        "ec2:DescribeNetworkInterfaces",
+        "ec2:GetTransitGatewayAttachmentPropagations"
+      ],
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:RequestedRegion": "$AWS_REGION"}}
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["ec2:CreateTransitGatewayConnect"],
+      "Resource": "\${EC2}:transit-gateway-attachment/$TRANSPORT"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "ec2:CreateTransitGatewayConnect",
+        "ec2:CreateTransitGatewayConnectPeer"
+      ],
+      "Resource": [
+        "\${EC2}:transit-gateway-attachment/*",
+        "\${EC2}:transit-gateway-connect-peer/*"
+      ],
+      "Condition": {"StringEquals": {
+        "aws:RequestTag/nektar.dvzr.io/cluster-uid": "$CLUSTER_UID"
+      }}
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["ec2:CreateTags"],
+      "Resource": [
+        "\${EC2}:transit-gateway-attachment/*",
+        "\${EC2}:transit-gateway-connect-peer/*"
+      ],
+      "Condition": {"StringEquals": {
+        "ec2:CreateAction": [
+          "CreateTransitGatewayConnect",
+          "CreateTransitGatewayConnectPeer"
+        ]
+      }}
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "ec2:CreateTransitGatewayConnectPeer",
+        "ec2:DeleteTransitGatewayConnect",
+        "ec2:DeleteTransitGatewayConnectPeer",
+        "ec2:AssociateTransitGatewayRouteTable",
+        "ec2:DisassociateTransitGatewayRouteTable",
+        "ec2:EnableTransitGatewayRouteTablePropagation",
+        "ec2:DisableTransitGatewayRouteTablePropagation"
+      ],
+      "Resource": [
+        "\${EC2}:transit-gateway-attachment/*",
+        "\${EC2}:transit-gateway-connect-peer/*"
+      ],
+      "Condition": {"StringEquals": {
+        "aws:ResourceTag/nektar.dvzr.io/cluster-uid": "$CLUSTER_UID"
+      }}
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "ec2:AssociateTransitGatewayRouteTable",
+        "ec2:DisassociateTransitGatewayRouteTable",
+        "ec2:EnableTransitGatewayRouteTablePropagation",
+        "ec2:DisableTransitGatewayRouteTablePropagation"
+      ],
+      "Resource": [
+        "\${EC2}:transit-gateway-route-table/$REPLIES",
+        "\${EC2}:transit-gateway-route-table/$REQUESTS"
+      ]
+    }
+  ]
+}
+EOF
+jq . nektar-policy.json`;
+
+<Snippet code={policy} />
+
+Review the generated ARNs. AWS checks the existing transport and the new Connect attachment separately. Only the new resource has the creation request tags. Keep the grant for the existing transport separate. See the [EC2 authorization reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonec2.html).
+
+If AWS associates or propagates new attachments by default, include any tables that the Controller must detach. If you omit `spec.aws.routeTables`, remove the four route change actions and the final statement. Keep permission to read attachment propagations.
+
+## Set up the EKS role
+
+Use the IAM OIDC provider for the EKS cluster. If it is absent, [create the provider](https://docs.aws.amazon.com/eks/latest/userguide/enable-iam-roles-for-service-accounts.html) first.
+
+Set `CLUSTER` to the EKS cluster name. Use a distinct role name for each installation. The trust policy binds the role to `nektar-system/nektar-controller`. Change the subject if you change the Helm release name or namespace.
+
+export const provider = `CLUSTER=my-cluster
+ROLE=nektar-controller
+ISSUER=$(aws eks describe-cluster --name "$CLUSTER" \\
+  --query 'cluster.identity.oidc.issuer' --output text | sed 's|^https://||')
+aws iam get-open-id-connect-provider \\
+  --open-id-connect-provider-arn "arn:aws:iam::\${ACCOUNT}:oidc-provider/$ISSUER"`;
+
+<Snippet code={provider} />
+
+Check the provider URL and account before you create the role.
+
+export const role = `cat > nektar-trust.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {
+      "Federated": "arn:aws:iam::\${ACCOUNT}:oidc-provider/$ISSUER"
+    },
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {"StringEquals": {
+      "\${ISSUER}:aud": "sts.amazonaws.com",
+      "\${ISSUER}:sub": "system:serviceaccount:nektar-system:nektar-controller"
+    }}
+  }]
+}
+EOF
+aws iam create-role --role-name "$ROLE" \\
+  --assume-role-policy-document file://nektar-trust.json
+aws iam put-role-policy --role-name "$ROLE" \\
+  --policy-name nektar-connect --policy-document file://nektar-policy.json
+aws iam get-role --role-name "$ROLE" --query Role.Arn --output text`;
+
+<Snippet code={role} />
+
+Copy the role ARN into the [Helm values](../install/). Helm creates the service account. Keep AWS access keys out of the values file.
+
+## Use a self-managed cluster
+
+Bind a dedicated role to the Controller service account through your workload identity provider. Use the provider’s trust policy and attach `nektar-policy.json` to that role. Configure the provider to supply temporary credentials to the AWS SDK in the Controller Pod.
+
+The Helm chart accepts service account annotations and environment variables for the Controller. Both workloads use the host network. Check what access the [EC2 instance profile](https://docs.aws.amazon.com/eks/latest/userguide/iam-roles-for-service-accounts.html) gives to Pods. Keep Connect permissions on the Controller role.
