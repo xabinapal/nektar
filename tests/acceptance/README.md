@@ -109,8 +109,14 @@ make acceptance-down
 `acceptance-test` checks TGW routes, forwarding and failover on the installed
 version. It does not rebuild images, roll workloads or replace a worker.
 Use `acceptance-deploy` to build and install changes, then repeat the test.
-Redeployment reuses the initial run's identities and credentials.
 Always run `acceptance-down` after interactive use, including failed tests.
+
+The controller uses a one-hour AWS session. If the session is near expiry
+or has expired, run `make acceptance-renew` from the original AWS identity
+before the next test, deployment or teardown. This assumes the same role,
+updates the controller Secret and waits for the controller rollout. It
+leaves the agents, images and network in place. Your shell's AWS credentials
+must still be valid. The kubeadm client certificate lasts one day.
 
 Use one lab per AWS account and region. Run `make acceptance-list` to see
 the current lab and `make acceptance-down` to remove it at any time,

@@ -101,6 +101,9 @@ def main(action):
         if action == "test":
             scenarios.run(lab, state)
             lab.record("scenarios passed")
+        elif action == "renew":
+            deploy.controller_session(lab)
+            deploy.rollout(lab, "deployment/nektar-controller", restart=True)
         elif action == "deploy":
             bundle = deploy.build(lab)
             running = compute.kubectl(

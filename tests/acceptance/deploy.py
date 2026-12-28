@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+from base64 import b64encode
 from datetime import UTC, datetime
 from shlex import quote
 from uuid import uuid4
@@ -175,16 +176,28 @@ def values(version, region):
 def prepare(lab, net):
     uid = get(lab, "namespace", "kube-system")["metadata"]["uid"]
     lab.ec2.create_tags(Resources=[lab.tgw], Tags=[{"Key": PREFIX + "cluster-uid", "Value": uid}])
-    credentials = iam.controller(lab, uid, net)
+    iam.put_controller_policy(lab, uid, net)
     namespace = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}
+    kubectl(lab, "apply", "--server-side", "-f", "-", stdin=json.dumps(namespace))
+    controller_session(lab)
+
+
+def controller_session(lab):
+    credentials = iam.assume_controller(lab)
     secret = {
         "apiVersion": "v1",
         "kind": "Secret",
         "metadata": {"name": "controller-aws", "namespace": NAMESPACE},
-        "stringData": {k: credentials[v] for k, v in CREDENTIALS.items()},
+        "data": {k: b64encode(credentials[v].encode()).decode() for k, v in CREDENTIALS.items()},
     }
-    for obj in (namespace, secret):
-        kubectl(lab, "apply", "--server-side", "-f", "-", stdin=json.dumps(obj))
+    kubectl(lab, "apply", "--server-side", "-f", "-", stdin=json.dumps(secret))
+    lab.record("controller session", expires=credentials["Expiration"].isoformat())
+
+
+def rollout(lab, workload, *, restart):
+    if restart:
+        kubectl(lab, "-n", NAMESPACE, "rollout", "restart", workload)
+    kubectl(lab, "-n", NAMESPACE, "rollout", "status", workload, "--timeout=3m")
 
 
 def install(lab, state, bundle, previous=None):

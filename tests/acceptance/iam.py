@@ -144,8 +144,7 @@ def put_controller_policy(lab, uid, net):
     )
 
 
-def controller(lab, uid, net):
-    put_controller_policy(lab, uid, net)
+def assume_controller(lab):
     return lab.aws.client("sts").assume_role(
         RoleArn=arn(lab, "controller"), RoleSessionName=lab.name, DurationSeconds=3600
     )["Credentials"]

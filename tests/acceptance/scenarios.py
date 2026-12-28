@@ -317,7 +317,7 @@ def upgrade(lab, state, bundle):
     with continuous(lab, state):
         deploy.release(lab, state, chart, version)
         for obj in ("deployment/nektar-controller", "daemonset/nektar-agent"):
-            kubectl(lab, "-n", deploy.NAMESPACE, "rollout", "status", obj, "--timeout=3m")
+            deploy.rollout(lab, obj, restart=False)
         convergence(lab, state)
         traffic(lab, state)
 

@@ -3,6 +3,8 @@ import os
 import subprocess
 import tempfile
 import unittest
+from base64 import b64decode
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -35,6 +37,7 @@ class AcceptanceTest(unittest.TestCase):
                     "up",
                     "down",
                     "test",
+                    "renew",
                     "deploy",
                     "status",
                     "list",
@@ -262,6 +265,46 @@ IP 169.254.1.1.1234 > 169.254.1.2.179: Flags [S], seq 3"""
                 json.loads((self.run.path / "state.json").read_text())["version"], "new"
             )
 
+    def test_renew_only_replaces_the_controller_session(self):
+        sts = self.aws.client("sts")
+        role = f"arn:aws:iam::123456789012:role/{self.run.name}-controller"
+        credentials = {
+            "AccessKeyId": "A" * 16,
+            "SecretAccessKey": "test-key",
+            "SessionToken": "test-token",
+            "Expiration": datetime.now(UTC) + timedelta(hours=1),
+        }
+        with (
+            tempfile.TemporaryDirectory(dir=ROOT / ".local") as tmp,
+            patch.dict(os.environ, {"ACCEPTANCE_ACCOUNT": "123456789012"}, clear=True),
+            patch("main.session", return_value=self.aws),
+            patch("main.discover", return_value=self.run),
+            patch("cleanup.load_state") as check,
+            patch.object(self.aws, "client", return_value=sts),
+            Stubber(sts) as stub,
+            patch("deploy.kubectl") as kube,
+        ):
+            self.run.path = Path(tmp)
+            stub.add_response(
+                "assume_role",
+                {"Credentials": credentials},
+                {"RoleArn": role, "RoleSessionName": self.run.name, "DurationSeconds": 3600},
+            )
+            main.main("renew")
+            check.assert_called_once_with(self.run)
+            stub.assert_no_pending_responses()
+        apply, restart, status = kube.call_args_list
+        secret = json.loads(apply.kwargs["stdin"])
+        self.assertEqual(
+            secret["metadata"], {"name": "controller-aws", "namespace": "nektar-system"}
+        )
+        self.assertEqual(b64decode(secret["data"]["AWS_SESSION_TOKEN"]), b"test-token")
+        self.assertEqual(restart.args[-2:], ("restart", "deployment/nektar-controller"))
+        self.assertEqual(
+            status.args[-3:], ("status", "deployment/nektar-controller", "--timeout=3m")
+        )
+        self.assertNotIn("test-token", str(self.run.record.mock_calls))
+
     def test_upgrade_before_failover(self):
         state = {
             "version": "previous",
@@ -275,7 +318,7 @@ IP 169.254.1.1.1234 > 169.254.1.2.179: Flags [S], seq 3"""
             patch("scenarios.continuous"),
             patch("scenarios.traffic", side_effect=lambda _, run: versions.append(run["version"])),
             patch("scenarios.convergence"),
-            patch("scenarios.kubectl") as kube,
+            patch("deploy.kubectl") as kube,
             patch("deploy.local") as helm,
             patch("scenarios.failures", side_effect=RuntimeError("failover")),
             self.assertRaisesRegex(RuntimeError, "failover"),

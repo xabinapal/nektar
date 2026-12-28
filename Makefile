@@ -175,7 +175,7 @@ test-reliability: ## Exercise failure and recovery in a disposable ten-node Kind
 	@sh dev/cluster.sh reliability
 
 ACCEPTANCE_TARGETS := acceptance acceptance-up acceptance-status acceptance-deploy acceptance-test \
-	acceptance-down acceptance-list
+	acceptance-renew acceptance-down acceptance-list
 .PHONY: acceptance-check $(ACCEPTANCE_TARGETS)
 
 acceptance-check: ## Check the AWS harness offline.
@@ -188,6 +188,7 @@ acceptance-up: ## Provision a temporary AWS lab and install the checkout.
 acceptance-status: ## Inspect the AWS lab.
 acceptance-deploy: ## Rebuild and upgrade Nektar in the running lab.
 acceptance-test: ## Verify TGW routes, GRE forwarding and Connect failover.
+acceptance-renew: ## Refresh the controller AWS session and roll its pods.
 acceptance-down: ## Remove the AWS lab.
 acceptance-list: ## Show the AWS lab in the selected account and region.
 

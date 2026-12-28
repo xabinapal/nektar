@@ -53,7 +53,6 @@ class IdentityTest(unittest.TestCase):
                         self.assertEqual(
                             trust["Principal"], {"Service": service + ".amazonaws.com"}
                         )
-                sts.assume_role.return_value = {"Credentials": {}}
                 net = {
                     "nodes": {"attachment": "tgw-attach-nodes"},
                     "client": {"attachment": "tgw-attach-client"},
@@ -61,7 +60,7 @@ class IdentityTest(unittest.TestCase):
                     "return": "rtb-b",
                     "excluded": "rtb-c",
                 }
-                iam.controller(lab, "uid", net)
+                iam.put_controller_policy(lab, "uid", net)
                 policy = client.put_role_policy.call_args.kwargs["PolicyDocument"]
                 prefix = f"arn:aws:ec2:eu-west-1:{ACCOUNT}:transit-gateway-"
                 resources = [prefix + k + "/*" for k in ("attachment", "connect-peer")]
