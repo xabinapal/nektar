@@ -1,0 +1,52 @@
+---
+title: NektarTunnel
+description: Each NektarTunnel records the controller’s assignment for one gateway node.
+---
+
+import ApiFields from "../../../components/site/ApiFields.astro";
+import Snippet from "../../../components/site/Snippet.astro";
+
+export const assignment = `apiVersion: nektar.dvzr.io/v1alpha1
+kind: NektarTunnel
+spec:
+  desiredState: Present
+  gatewayRef:
+    name: lab
+    namespace: default
+  returnCIDRs:
+    - 203.0.113.0/24
+  gre:
+    insideCIDR: 169.254.100.0/29`;
+
+## Local example
+
+This excerpt shows part of an example assignment in the local lab. The controller writes the resource when you configure a `NektarGateway`.
+
+<Snippet label="YAML" code={assignment} />
+
+## Assignment
+
+<dl>
+  <dt><code>spec.nodeRef</code></dt>
+  <dd>Identifies the node that should configure this tunnel.</dd>
+  <dt><code>spec.gatewayRef</code></dt>
+  <dd>Identifies the gateway that owns the assignment.</dd>
+  <dt><code>spec.aws.connectPeerID</code></dt>
+  <dd>Links the node to its Transit Gateway Connect peer.</dd>
+</dl>
+
+## Routing
+
+The tunnel uses a small inside network for BGP. The return prefixes in `spec.returnCIDRs` tell the node which client networks to reach through GRE.
+
+## Inspect the status
+
+While a gateway is active in the local lab, inspect the assignments and their host observations.
+
+<Snippet code="kubectl --kubeconfig .local/kubeconfig get nektartunnels -o yaml" />
+
+Compare the reported interface and routes with the [traffic checks](../quick-start/#check-the-round-trip).
+
+## Field list
+
+<ApiFields resource="nektartunnels" />

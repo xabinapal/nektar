@@ -1,0 +1,26 @@
+---
+import { ArrowUp } from "@lucide/astro";
+import wordmark from "../../assets/brand/wordmark.svg?url";
+import { consentEnabled } from "../../data/cookies";
+import { site } from "../../lib/site";
+import { withBase } from "../../lib/urls";
+const href = (path: string) => withBase(path, import.meta.env.BASE_URL);
+---
+
+<footer class="site-footer">
+  <div class="wrap foot">
+    <a class="brand" href={href("/")}
+      ><img src={wordmark} width="1180" height="624" alt="Nektar home"></a
+    >
+    {site.navigation.map(({ path, label }) => <a href={href(path)}>{label}</a>)}
+    <a href={site.repository}>GitHub</a>
+    {consentEnabled && (
+      <button type="button" data-cc="show-preferencesModal" disabled>
+        Cookie preferences
+      </button>
+    )}
+    <a class="top-link" href="#top"
+      >Back to top <ArrowUp class="icon" aria-hidden="true" /></a
+    >
+  </div>
+</footer>

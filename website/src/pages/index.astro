@@ -1,0 +1,110 @@
+---
+import bee from "../assets/brand/bee.svg?url";
+import combRight from "../assets/brand/comb-right.svg?url";
+import GitHub from "../assets/brand/github.svg";
+import pool from "../assets/brand/pool.svg?url";
+import CtaLink from "../components/site/CtaLink.astro";
+import PacketRoute from "../components/site/PacketRoute.astro";
+import Site from "../layouts/Site.astro";
+import { site } from "../lib/site";
+import "../styles/home.css";
+---
+
+<Site
+  path="/"
+  title="Cilium meets Transit Gateway"
+  description={site.description}
+>
+  <section class="sky" aria-labelledby="headline">
+    <div class="artwork" aria-hidden="true">
+      <img class="comb-right" src={combRight} alt="">
+      <img class="pool" src={pool} alt="">
+    </div>
+    <div class="wrap hero">
+      <div class="pitch">
+        <h1 id="headline">Cilium meets <span>Transit Gateway</span></h1>
+        <p>{site.description}</p>
+        <div class="actions">
+          <CtaLink
+            to="/docs/quick-start/"
+            label="Quick start"
+            class="button honey"
+          />{" "}
+          <a class="button" href={site.repository}>
+            <GitHub class="icon" aria-hidden="true" />View on GitHub
+          </a>{" "}
+          <a class="button kofi" href="https://ko-fi.com/xabinapal">
+            <svg
+              class="icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path
+                d="M2 5h16v9a5 5 0 0 1-5 5H7a5 5 0 0 1-5-5ZM18 6h1a4 4 0 0 1 0 8h-1"
+              />
+              <path
+                fill="currentColor"
+                stroke="none"
+                d="M10 16 6.4 12.3C4 9.6 7.7 6.3 10 9c2.3-2.7 6 .6 3.6 3.3Z"
+              />
+            </svg>
+            Support me on Ko-fi
+          </a>
+        </div>
+      </div>
+      <div class="mascot" aria-hidden="true">
+        <svg class="trail" viewBox="0 0 720 274" fill="none" aria-hidden="true">
+          <path
+            d="M135 82C-12 139 61 223 245 170C444 113 481 15 414 66C339 123 530 241 743 24"
+            stroke="#045358"
+            stroke-width="5.6"
+            stroke-linecap="round"
+            stroke-dasharray="10 16"
+            opacity=".7"
+          />
+        </svg>
+        <img
+          class="bee"
+          width="832"
+          height="1110"
+          src={bee}
+          alt=""
+          fetchpriority="high"
+        >
+        {[1, 2, 3, 4, 5].map((i) => <i class={`spark s${i}`}></i>)}
+      </div>
+    </div>
+    <svg
+      class="wave"
+      viewBox="0 0 1440 96"
+      preserveAspectRatio="none"
+      aria-hidden="true"
+    >
+      <path
+        fill="var(--shadow-mast)"
+        d="M0 56Q130 8 327 36T718 31T1124 40Q1300 65 1440 4V100H0Z"
+      />
+      <path
+        fill="currentColor"
+        d="M0 65Q130 17 327 45T718 40T1124 49Q1300 74 1440 13V100H0Z"
+      />
+    </svg>
+  </section>
+  <PacketRoute />
+  <section class="wrap setup" aria-labelledby="setup-title">
+    <h2 class="rays" id="setup-title">Inside the local trial</h2>
+    <p>
+      Use a kind cluster and a simulated Transit Gateway to send requests to a
+      Kubernetes service without an AWS account.
+    </p>
+    <CtaLink
+      to="/docs/quick-start/"
+      label="Open the walkthrough"
+      class="button honey"
+    />
+  </section>
+</Site>

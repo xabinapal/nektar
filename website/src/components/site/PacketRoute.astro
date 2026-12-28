@@ -1,0 +1,112 @@
+---
+import cilium from "../../assets/brand/cilium.svg?url";
+import monogram from "../../assets/brand/monogram.svg?url";
+import gateway from "../../assets/brand/transit-gateway.svg?url";
+import CtaLink from "./CtaLink.astro";
+import { withBase } from "../../lib/urls";
+---
+
+<section class="journey wrap" id="how" aria-labelledby="journey-title">
+  <h2 class="rays" id="journey-title">How it works</h2>
+  <p class="lead">
+    Nektar sets up Transit Gateway Connect. Cilium advertises the IPs of the
+    Services you select.
+  </p>
+  <fieldset class="direction" aria-label="Packet direction">
+    <span
+      >Inbound ·{" "}
+      <a
+        href={withBase(
+          "/docs/architecture/#outbound-traffic",
+          import.meta.env.BASE_URL,
+        )}
+        >See outbound traffic</a
+      ></span
+    >
+    <button type="button" data-way="in" aria-pressed="true">Inbound</button>
+    <button type="button" data-way="out" aria-pressed="false">Outbound</button>
+  </fieldset>
+  <div class="route" data-flow="in">
+    <svg
+      class="line"
+      aria-hidden="true"
+      viewBox="0 0 1000 100"
+      preserveAspectRatio="none"
+    >
+      <path
+        d="M0 70 Q125 -13 250 38 T500 55 T750 57 T1000 38"
+        fill="none"
+        stroke="#167874"
+        stroke-width="4"
+        stroke-linecap="round"
+        stroke-dasharray="8 12"
+      />
+    </svg>
+    <ol aria-live="polite" aria-atomic="true">
+      <li>
+        <img class="node" src={gateway} width="162" height="146" alt="">
+        <h3>AWS Transit Gateway</h3>
+        <p class="inbound">
+          A client connects to the Service IP. Transit Gateway uses equal-cost
+          multipath routing (ECMP) to select a path.
+        </p>
+        <p class="outbound" data-llms-ignore>
+          Transit Gateway uses its route table to send the reply to the client’s
+          network.
+        </p>
+      </li>
+      <li>
+        <img class="node" src={monogram} width="162" height="146" alt="">
+        <h3>Nektar</h3>
+        <p class="inbound">
+          The request travels through the tunnel that Nektar set up on the
+          selected gateway node.
+        </p>
+        <p class="outbound" data-llms-ignore>
+          The gateway node uses the return route that Nektar configured. It
+          sends the reply through the tunnel.
+        </p>
+      </li>
+      <li>
+        <img class="node" src={cilium} width="162" height="146" alt="">
+        <h3>Cilium</h3>
+        <p class="inbound">
+          Cilium looks up the Service IP and port. It sends the request to a
+          ready Pod.
+        </p>
+        <p class="outbound" data-llms-ignore>
+          The Pod replies. Cilium sets the source address of the reply to the
+          Service IP that the client used.
+        </p>
+      </li>
+    </ol>
+  </div>
+  <CtaLink
+    class="text-link"
+    to="/docs/architecture/"
+    label="Explore the architecture"
+  />
+</section>
+
+<script>
+const route = document.querySelector<HTMLElement>(".route");
+const steps = route?.querySelector("ol");
+const line = route?.querySelector(".line path");
+if (route && steps && line) {
+  const choices = document.querySelectorAll<HTMLButtonElement>("[data-way]");
+  for (const button of choices) {
+    button.addEventListener("click", () => {
+      if (route.dataset.flow === button.dataset.way) return;
+      for (const choice of choices)
+        choice.ariaPressed = String(choice === button);
+      route.dataset.flow = button.dataset.way;
+      steps.replaceChildren(...Array.from(steps.children).reverse());
+      for (const animation of line.getAnimations()) {
+        animation.currentTime = 0;
+        animation.play();
+      }
+    });
+  }
+  document.documentElement.classList.add("has-route");
+}
+</script>

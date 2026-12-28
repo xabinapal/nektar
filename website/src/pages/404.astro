@@ -1,0 +1,33 @@
+---
+import Site from "../layouts/Site.astro";
+import CtaLink from "../components/site/CtaLink.astro";
+import bee from "../assets/brand/bee.svg?url";
+import { documentationPath } from "../data/documentation";
+import { withBase } from "../lib/urls";
+---
+
+<Site
+  path="/404.html"
+  title="Page not found"
+  description="Find your way back to Nektar or browse the documentation."
+>
+  <section class="wrap">
+    <img src={bee} alt="" width="148" height="197">
+    <h1>Page not found</h1>
+    <a href={withBase(documentationPath, import.meta.env.BASE_URL)}
+      >Browse the documentation</a
+    >
+    <CtaLink to="/" label="Back to Nektar" class="button honey" />
+  </section>
+</Site>
+
+<style>
+section {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.5rem;
+  padding-block: 4rem;
+  text-align: center;
+}
+</style>

@@ -9,6 +9,7 @@
       "include-component-in-tag": false,
       "exclude-paths": [
         "charts",
+        "website",
         "simulator",
         "dev",
         "tests",

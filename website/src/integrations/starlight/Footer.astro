@@ -1,0 +1,23 @@
+---
+const { prev, next } = Astro.locals.starlightRoute.pagination;
+---
+
+<nav
+  class="turn"
+  aria-label="Adjacent chapters"
+  data-pagefind-ignore
+  data-llms-ignore
+>
+  {prev && (
+    <a rel="prev" href={prev.href}>
+      <small>Previous</small>
+      {prev.label}
+    </a>
+  )}
+  {next && (
+    <a rel="next" href={next.href}>
+      <small>Next</small>
+      {next.label}
+    </a>
+  )}
+</nav>

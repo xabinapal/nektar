@@ -1,0 +1,29 @@
+---
+title: Architecture
+description: Nektar prepares the gateway nodes. Linux and Cilium handle the packets travelling between AWS and the cluster.
+---
+
+import CtaLink from "../../../components/site/CtaLink.astro";
+
+## Controller and agent
+
+In this example two nodes share the traffic for a service. Each node has a separate Connect peer.
+
+1. The controller selects gateway nodes and manages Connect attachments and peers.
+2. It creates a [NektarTunnel](../tunnel/) assignment for each node.
+3. The node agent configures the GRE interface and return routes.
+4. Cilium advertises the service IP over BGP when the path is ready.
+
+## Inbound traffic
+
+A client opens a connection to the service IP. Transit Gateway selects an equal-cost path and sends the packet through a GRE tunnel. Cilium chooses a backend for the request.
+
+## Outbound traffic
+
+The pod responds to the client. A route on the gateway node points the reply back through the tunnel. Transit Gateway uses its route table to reach the client network.
+
+<CtaLink class="text-link" to="/#how" label="View the packet diagram" />
+
+## What the simulator tests
+
+The [local trial](../quick-start/) pairs a router with a separate client. You can inspect the routes on the router and check the response the client receives.

@@ -1,0 +1,119 @@
+name: website
+
+on:
+  pull_request:
+    paths: &website [website/**, charts/nektar/crds/**, .github/workflows/website.yml]
+  push:
+    branches: [main]
+    tags: ['website-v*.*.*']
+    paths: *website
+
+permissions: {}
+
+concurrency:
+  group: website-${{ github.ref_type == 'tag' && 'deployment' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    if: github.ref_type != 'tag' || (github.event.created && !github.event.deleted && !github.event.forced)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: website
+    env:
+      PUBLIC_CLOUDFLARE_COOKIE: ${{ vars.PUBLIC_CLOUDFLARE_COOKIE }}
+      PUBLIC_ENABLE_CONSENT: ${{ vars.PUBLIC_ENABLE_CONSENT }}
+      PUBLIC_GA_MEASUREMENT_ID: ${{ vars.PUBLIC_GA_MEASUREMENT_ID }}
+    steps:
+      - name: check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: check the website release tag and source
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          test "$GITHUB_REF_NAME" = "website-v$(jq -er .website release-please-manifest.json)"
+          test "$GITHUB_REF_NAME" = "website-v$(jq -er .version package.json)"
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null
+      - name: set up node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: website/package.json
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - name: install required npm version
+        run: npm install --global npm@12.2.3
+      - name: install locked dependencies
+        run: make bootstrap
+      - name: install chromium
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: check the project path and root preview
+        if: github.event_name == 'pull_request'
+        env:
+          ASTRO_SITE_ORIGIN: https://example.invalid
+        run: |
+          ASTRO_BASE_PATH=/nektar make ci
+          SITE_NOINDEX=true make test-artifacts
+      - name: run website checks
+        if: github.event_name == 'push'
+        run: make ci
+      - name: upload website
+        if: github.ref_type == 'tag'
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: website/dist
+
+  release-please:
+    name: release website
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: generate github app token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      - name: run release please
+        id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: website/release-please-config.json
+          manifest-file: website/release-please-manifest.json
+      - name: reserve latest for application releases
+        if: steps.release.outputs['website--release_created'] == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.release.outputs['website--tag_name'] }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest=false
+
+  publish:
+    name: deploy website
+    needs: verify
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: deploy website
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

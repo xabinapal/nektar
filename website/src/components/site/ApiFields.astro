@@ -1,0 +1,77 @@
+---
+import { readFile } from "node:fs/promises";
+import { parse } from "yaml";
+
+interface Props {
+  resource: "nektargateways" | "nektartunnels" | "nektaraddressleases";
+}
+
+interface Field {
+  type: string;
+  properties?: Record<string, Field>;
+  items?: Field;
+  required?: string[];
+  enum?: string[];
+  default?: string;
+}
+
+const file = `../charts/nektar/crds/nektar.dvzr.io_${Astro.props.resource}.yaml`;
+const { spec } = parse(await readFile(file, "utf8"));
+const version = spec.versions.find(
+  (entry: { storage: boolean }) => entry.storage,
+);
+const schema: Field = version.schema.openAPIV3Schema;
+const fields: { path: string; details: string }[] = [];
+
+function collect(parent: Field, prefix = "") {
+  for (const [name, field] of Object.entries(parent.properties ?? {})) {
+    if (!prefix && name !== "spec" && name !== "status") continue;
+    const path = prefix + name;
+    const details = [
+      field.items ? `array of ${field.items.type}s` : field.type,
+    ];
+    if (parent.required?.includes(name)) details.push("required");
+    if (field.default !== undefined) details.push(`default ${field.default}`);
+    if (field.enum) details.push(field.enum.join(" or "));
+    fields.push({ path, details: details.join(", ") });
+    collect(field.items ?? field, path + (field.items ? "[]." : "."));
+  }
+}
+collect(schema);
+---
+
+<dl class="fields not-content">
+  {fields.map(({ path, details }) => (
+    <div id={path} data-pagefind-title={path}>
+      <dt>
+        <code>{path}</code>
+      </dt>{" "}
+      <dd>{details}</dd>
+    </div>
+  ))}
+</dl>
+
+<style>
+.fields {
+  border-bottom: 1px solid var(--panel-rule);
+  font-size: 0.94em;
+}
+.fields div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 12px;
+  padding-block: 8px;
+  scroll-margin-top: 32px;
+  border-top: 1px solid var(--panel-rule);
+}
+.fields :is(dt, dd) {
+  margin: 0;
+}
+.fields dt {
+  min-width: 0;
+}
+.fields :target {
+  --inline-bg: var(--honey);
+}
+</style>

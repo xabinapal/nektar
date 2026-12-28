@@ -1,0 +1,154 @@
+@import "./fonts.css";
+
+@import "./brand.css";
+@import "./panels.css";
+@import "./masthead.css";
+
+@theme static {
+  --container-content: 76rem;
+  --container-narrow: 50rem;
+  --text-display: clamp(2.25rem, 4vw, 3.5rem);
+  --text-heading: clamp(1.75rem, 3vw, 2.5rem);
+  --text-title: 1.25rem;
+  --text-body-lg: 1.0625rem;
+  --ease-brand: cubic-bezier(0.2, 0, 0, 1);
+}
+
+:root {
+  color-scheme: light;
+  /* Brand and interface colors */
+  --honey: #ffbf16;
+  --amber: #f99400;
+  --honey-light: #ffce36;
+  --honey-dark: #ffb309;
+  --sky-light: #9fead8;
+  --sky-mid: #41b0aa;
+  --sea: #08717b;
+  --deep: #03444b;
+  --terminal: #063d41;
+  --terminal-text: #faffea;
+  --ink: #331d00;
+  --body: #392c19;
+  --paper: #fffbea;
+  --cream: #fffde9;
+  --sky-text: #103838;
+  --text-link: #045f61;
+  --nav-accent: #ffbc12;
+  --menu-hover: #ffdf72;
+  --spark: #ffde5c;
+  --direction-track: #fff2c7;
+  --direction-hover: #ffde75;
+  --route-line: #25847b;
+  --footer: #073f42;
+  --scroll-thumb: #227973;
+  --terminal-bar: #085258;
+  --terminal-label: #c6faec;
+  --terminal-accent: #ffda50;
+  --terminal-scroll: #75c7bf;
+  --shortcut: #efe9ce;
+  --panel-backdrop: #012d34a8;
+  --panel-rule: #dcd4b7;
+  --panel-hover: #b3f0de;
+  --panel-detail: #28625e;
+  --chapter-hover: #faedc4;
+  --contents: #654f33;
+  --contents-active: #026869;
+  --summary: #075b5f;
+  --marker: #09675e;
+  --article-link: #046268;
+  --inline-bg: #f8edc8;
+  --inline-ink: #563600;
+  --turn-rule: #e4d8ac;
+  --turn-label: #624924;
+
+  /* Shape and type scales */
+  --radius-inline: 5px;
+  --radius-shortcut: 6px;
+  --radius-control: 8px;
+  --radius-menu-item: 11px;
+  --radius-chapter: 12px;
+  --radius-note: 16px;
+  --radius-snippet: 18px;
+  --radius-button: 19px;
+  --radius-dialog: 24px;
+  --radius-pill: 100px;
+
+  --size-shortcut: 13px;
+  --size-label: 0.88rem;
+  --size-control: 0.94rem;
+  --size-emphasis: 1.12rem;
+  --size-footer: 0.93rem;
+  --size-article: 1.07rem;
+  --size-base: 1rem;
+  --size-footer-small: 0.85rem;
+  --size-article-mobile: 1.05rem;
+  --size-lead-mobile: 1.06rem;
+  --size-section-mobile: 1.65rem;
+  --size-headline-small: 2.15rem;
+
+  /* Depth and layout */
+  --shadow-display: #03444b48;
+  --shadow-mast: #03444b3b;
+  --shadow-snippet: #03444b31;
+  --shadow-dialog: #03444b38;
+  --shadow-step: #331d0026;
+  --sky: radial-gradient(
+    ellipse 75% 82% at 48% 43%,
+    var(--sky-light),
+    var(--sky-mid) 62%,
+    var(--sea)
+  );
+  --button-depth: 5px;
+  --lift: 0 var(--button-depth) var(--ink), 0 10px #03444b36;
+  --mast: clamp(94px, 8.5vw, 124px);
+  --page-top: clamp(36px, 4vw, 72px);
+  --wave-height: clamp(64px, 6.65vw, 115px);
+  --gutter: clamp(18px, 10vw - 42px, 116px);
+  --mono: JetBrains, monospace;
+  --radius-button-mobile: var(--radius-note);
+  --selection: var(--terminal-accent);
+  font:
+    650 clamp(16px, 1vw + 7px, 17px) / 1.53 Nunito,
+    sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+
+  /* Map the site palette to the shared layout and component tokens. */
+  --radius: var(--radius-control);
+  --font-heading-family: Lilita, sans-serif;
+  --font-body-family: Nunito, sans-serif;
+  --background: var(--paper);
+  --foreground: var(--ink);
+  --card: var(--background);
+  --card-foreground: var(--foreground);
+  --popover: var(--background);
+  --popover-foreground: var(--foreground);
+  --primary: var(--sea);
+  --primary-hover: var(--deep);
+  --primary-foreground: var(--cream);
+  --secondary: var(--direction-track);
+  --secondary-foreground: var(--foreground);
+  --muted: var(--shortcut);
+  --muted-foreground: var(--panel-detail);
+  --accent: var(--honey);
+  --accent-foreground: var(--ink);
+  --destructive: #a32632;
+  --destructive-foreground: var(--cream);
+  --border: var(--panel-rule);
+  --input: var(--text-link);
+  --ring: var(--ink);
+  --scrollbar-thumb: var(--scroll-thumb);
+  --scrollbar-track: var(--paper);
+  --scrollbar-thumb-hover: var(--deep);
+  --scrollbar-fallback-size: 12px;
+  --surface-inverse: var(--deep);
+  --foreground-inverse: var(--cream);
+  --elevation-menu: var(--lift);
+  --duration-fast: 160ms;
+  --duration-nav: 200ms;
+  --duration-reveal: 300ms;
+  --control-height: 46px;
+  --page-gutter: var(--gutter);
+  --space-section: 4rem;
+  scroll-padding-top: 0;
+}

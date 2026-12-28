@@ -1,0 +1,330 @@
+body {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  caret-color: var(--sea);
+}
+html:not([data-theme]) body {
+  -webkit-font-smoothing: auto;
+}
+small {
+  font-size: smaller;
+}
+#site-shell > .reader {
+  flex-grow: 1;
+}
+::selection {
+  background: var(--selection);
+  color: var(--ink);
+}
+:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 5px;
+  box-shadow: 0 0 0 5px var(--cream);
+}
+a {
+  color: inherit;
+  text-underline-offset: 0.2em;
+  text-decoration: underline;
+}
+button {
+  cursor: pointer;
+}
+button,
+a {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+.icon,
+.cta-link > svg {
+  stroke-width: 2.35;
+  width: 1.24em;
+  height: 1.24em;
+  flex: none;
+  vertical-align: middle;
+}
+h1,
+h2,
+h3 {
+  font:
+    400 1em / 1.05 Lilita,
+    sans-serif;
+  color: inherit;
+  letter-spacing: normal;
+  overflow-wrap: normal;
+  text-wrap: balance;
+}
+h1 {
+  font-size: clamp(2.6rem, 4.35vw, 3.8rem);
+}
+h2 {
+  font-size: clamp(2.4rem, 4.35vw, 3.8rem);
+}
+h3 {
+  font-size: clamp(1.38rem, 2.1vw, 1.8rem);
+}
+.rays {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32em;
+}
+.rays::before,
+.rays::after {
+  content: "";
+  background:
+    center / contain no-repeat
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 46 56'%3E%3Cpath fill='%23ffac00' d='M41 24Q4 14 14 5T41 24M34 32Q0 41 2 28T34 32M37 39Q14 61 12 50T37 39'/%3E%3C/svg%3E");
+  width: 0.78em;
+  height: 0.87em;
+}
+.rays::after {
+  transform: scaleX(-1);
+}
+@keyframes travel {
+  to {
+    stroke-dashoffset: -240;
+  }
+}
+.wrap {
+  width: min(100% - var(--gutter) * 2, 1216px);
+  margin-inline: auto;
+}
+@media (max-width: 720px) {
+  h1 {
+    font-size: clamp(2rem, 10vw, 3rem);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    /* biome-ignore lint/complexity/noImportantStyles: respect the reader’s motion preference */
+    animation: none !important;
+    /* biome-ignore lint/complexity/noImportantStyles: respect the reader’s motion preference */
+    transition: none !important;
+  }
+}
+
+a.button,
+.cm__btn,
+.pm__btn,
+a.text-link,
+.bar,
+.bar span,
+.copy {
+  display: flex;
+  align-items: center;
+}
+button,
+.github,
+.button,
+.text-link {
+  transition:
+    transform 0.16s ease,
+    box-shadow 0.16s ease,
+    background 0.16s ease;
+}
+.button,
+.cm__btn,
+.pm__btn {
+  text-decoration: none;
+  background: var(--cream);
+  border: 3px solid var(--ink);
+  border-radius: var(--radius-button);
+  font-weight: 1000;
+  justify-content: center;
+  line-height: 1.15;
+  box-shadow: var(--lift);
+}
+.cta-link:is(.button, .text-link) {
+  white-space: normal;
+  text-underline-offset: 0.2em;
+}
+a.button {
+  color: inherit;
+  text-decoration: none;
+  gap: 12px;
+  min-height: 60px;
+  padding: 14px 26px;
+  font-size: 1.1rem;
+}
+.button svg {
+  stroke-width: 2.6px;
+}
+:is(.button, .cm__btn, .pm__btn, .search-open, .github, .menu) {
+  scroll-margin-block: 14px;
+  &:hover {
+    transform: translateY(-3px);
+  }
+  &:active {
+    --button-depth: 1px;
+    transform: translateY(3px);
+    box-shadow: 0 var(--button-depth) var(--ink);
+  }
+  /* Include the solid lower edge in the focus ring. */
+  &:focus-visible {
+    position: relative;
+    outline: none;
+  }
+  &:focus-visible::after {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    inset: -3px -3px calc(-3px - var(--button-depth));
+    border-radius: inherit;
+    outline: 3px solid var(--ink);
+    outline-offset: 3px;
+    box-shadow: 0 0 0 3px var(--cream);
+  }
+}
+.honey,
+:where(#cc-main) [data-role="all"] {
+  background: var(--honey)
+    linear-gradient(170deg, var(--honey-light) 10%, var(--honey-dark) 90%);
+  box-shadow:
+    inset 0 -4px var(--amber),
+    var(--lift);
+}
+.kofi {
+  --kofi-coral: #ff5e5b;
+  --kofi-light: #ff7774;
+  --kofi-edge: #d83a3d;
+  background: linear-gradient(
+    170deg,
+    var(--kofi-light) 10%,
+    var(--kofi-coral) 90%
+  );
+  box-shadow:
+    inset 0 -4px var(--kofi-edge),
+    var(--lift);
+}
+a.text-link {
+  padding-block: 10px;
+  width: fit-content;
+  gap: 8px;
+  color: var(--text-link);
+  font-weight: 950;
+  text-decoration: underline;
+}
+.text-link:hover {
+  transform: translateX(4px);
+}
+
+/* Extend compact tap targets without stretching their backgrounds. */
+.has-nav .mast nav a::before,
+.direction button::before {
+  content: "";
+  position: absolute;
+  inset: -14px 0;
+  height: 44px;
+  margin: auto;
+}
+
+/* Command blocks */
+.snippet {
+  border-radius: var(--radius-snippet);
+  background: var(--terminal);
+  box-shadow: 0 6px 0 var(--shadow-snippet);
+  color: var(--terminal-text);
+  overflow: hidden;
+}
+.bar {
+  font-size: 0.84rem;
+  font-weight: 850;
+  justify-content: space-between;
+  padding: 10px 17px;
+  gap: 12px;
+  background: var(--terminal-bar);
+  color: var(--terminal-label);
+}
+.bar span {
+  gap: 7px;
+}
+.copy {
+  color: var(--cream);
+  flex-shrink: 0;
+  padding-block: 7px;
+  margin-block: -7px;
+}
+.copy:disabled {
+  visibility: hidden;
+}
+.copy > span {
+  padding: 5px 8px;
+  border-radius: var(--radius-control);
+}
+.copy:hover > span {
+  background: var(--sea);
+}
+.copy:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+.copy:focus-visible > span {
+  outline: 3px solid var(--honey);
+}
+code,
+pre {
+  font: 500 0.91em / 1.7 var(--mono);
+}
+pre {
+  padding: 21px 23px;
+  overflow: auto;
+  scrollbar-color: var(--terminal-scroll) var(--deep);
+}
+pre:focus-visible {
+  outline-color: transparent;
+  outline-offset: -3px;
+  box-shadow: inset 0 -3px var(--honey);
+  scrollbar-color: var(--honey) var(--deep);
+}
+pre code {
+  font-size: inherit;
+}
+pre b {
+  font-weight: 600;
+  color: var(--terminal-accent);
+}
+
+@media (max-width: 1160px) {
+  a.button {
+    font-size: var(--size-base);
+    padding: 13px 21px;
+    min-height: 55px;
+    gap: 10px;
+  }
+}
+@media (max-width: 980px) {
+  a.button {
+    padding-inline: 16px;
+  }
+}
+@media (max-width: 860px) {
+  a.button {
+    gap: 7px;
+    min-height: 50px;
+    border-radius: var(--radius-button-mobile);
+    padding: 12px 14px;
+  }
+}
+@media (max-width: 720px) {
+  pre {
+    padding: 17px 14px;
+    font-size: 0.84em;
+    white-space: pre;
+  }
+  .bar {
+    padding: 7px 12px;
+  }
+}
+@media (max-width: 425px) {
+  a.button {
+    font-size: var(--size-control);
+    padding: 11px 12px;
+    border-width: 2.5px;
+  }
+  .button svg {
+    width: 1.16em;
+    height: 1.16em;
+  }
+}

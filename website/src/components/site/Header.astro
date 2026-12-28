@@ -1,0 +1,95 @@
+---
+import { Menu, X } from "@lucide/astro";
+import GitHub from "../../assets/brand/github.svg";
+import wordmark from "../../assets/brand/wordmark.svg?url";
+import { site } from "../../lib/site";
+import { withBase } from "../../lib/urls";
+import SiteSearch from "./SiteSearch.astro";
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
+const home = Astro.url.pathname === withBase("/", base);
+const current = Astro.url.pathname.replace(/\/?$/, "/");
+---
+
+<script is:inline>
+// Keep the native links available if the navigation module fails.
+document.documentElement.classList.add("nav-pending");
+document.addEventListener("DOMContentLoaded", () => {
+  document.documentElement.classList.remove("nav-pending");
+});
+if (/Mac|iPhone|iPad/.test(navigator.userAgent))
+  document.documentElement.classList.add("apple");
+document.fonts.load("1em Nunito, Lilita");
+</script>
+
+<header
+  class:list={["mast", home ? "home" : "inner"]}
+  id="top"
+  x-data="siteNav"
+  x-init="$watch('open', (menu) => lockMenuScroll(menu === 'primary'))"
+  x-on:keydown.escape.window="if (open) { dismiss(); $refs.burger.focus() }"
+  x-on:resize.window="dismiss()"
+  x-on:click.window="if (open && !$refs.burger.contains($event.target)) dismiss()"
+  x-on:focusin.window="if (open && !$refs.burger.contains($event.target) && !$refs.primary.contains($event.target)) dismiss()"
+>
+  <div class="wrap mast-inner">
+    <a class="brand" aria-label="Nektar home" href={withBase("/", base)}>
+      <img src={wordmark} width="1180" height="624" alt="Nektar">
+    </a>
+    <nav
+      id="primary"
+      x-ref="primary"
+      aria-label="Main navigation"
+      x-on:auxclick="if ($event.button === 1) setTimeout(() => dismiss(), 0)"
+    >
+      {site.navigation.map(({ label, path }) => {
+        const url = withBase(path, base);
+        const active =
+          current === url || (path !== "/" && current.startsWith(url));
+        return (
+          <a
+            href={url}
+            aria-current={
+              active ? (current === url ? "page" : "true") : undefined
+            }
+          >
+            {label}
+          </a>
+        );
+      })}
+    </nav>
+    <div class="utilities">
+      <SiteSearch />
+      <a class="github" href={site.repository}>
+        <GitHub
+          width="22"
+          height="22"
+          role="img"
+          aria-label="Nektar on GitHub"
+        />
+      </a>
+      <button
+        class="menu"
+        type="button"
+        disabled
+        x-ref="burger"
+        x-bind:disabled="false"
+        x-bind:aria-expanded="open === 'primary'"
+        x-bind:aria-label="open ? 'Close menu' : 'Open menu'"
+        x-on:click="toggle('primary'); if (open && !$event.detail) $nextTick(() => $refs.primary.querySelector('a').focus())"
+        aria-controls="primary"
+        aria-expanded="false"
+        aria-label="Open menu"
+      >
+        <Menu class="icon" aria-hidden="true" /><X
+          class="icon"
+          aria-hidden="true"
+        />
+      </button>
+    </div>
+  </div>
+</header>
+
+<script>
+import "../../lib/browser/navigation";
+</script>

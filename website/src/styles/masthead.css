@@ -1,0 +1,368 @@
+.mast {
+  position: relative;
+  z-index: 5;
+  height: var(--mast);
+}
+.mast.home {
+  position: absolute;
+  inset: 0 0 auto;
+}
+.mast-inner,
+.foot {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  justify-content: space-between;
+}
+.brand {
+  width: clamp(113px, 10.7vw, 158px);
+  display: block;
+  /* The letters are centered 12% above the SVG midpoint because of the N's drop. */
+  transform: translateY(12%);
+}
+.mast-inner {
+  column-gap: 12px;
+  padding-block-end: 6px;
+}
+.mast nav,
+.utilities,
+.search-open,
+.github,
+.menu,
+.foot a {
+  display: flex;
+  align-items: center;
+}
+.mast nav {
+  gap: clamp(23px, 5vw - 20px, 54px);
+  font-weight: 950;
+}
+.foot a,
+.mast :where(nav) a {
+  text-decoration: none;
+}
+.mast :where(nav) a {
+  position: relative;
+  padding: 0.48em 0;
+  white-space: nowrap;
+}
+.mast nav a::after {
+  content: "";
+  position: absolute;
+  bottom: 2px;
+  left: 0;
+  width: 100%;
+  height: 6px;
+  border-radius: 68% 32% 75% 25%;
+  transform: rotate(-2deg) scaleX(0);
+  transition: transform 0.25s ease;
+  background: var(--nav-accent);
+}
+.mast nav a:is([aria-current], :hover)::after {
+  transform: rotate(-2deg) scaleX(1);
+}
+.utilities {
+  --utility-gap: clamp(8px, 4vw - 8px, 12px);
+  gap: var(--utility-gap);
+}
+.search-open,
+.github,
+.menu {
+  --button-depth: 3px;
+  border: 2.5px solid var(--ink);
+  background: var(--cream);
+  box-shadow: 0 var(--button-depth) var(--ink);
+  border-radius: var(--radius-pill);
+  min-height: 44px;
+  font-size: 15px;
+  font-weight: 900;
+}
+.search-open {
+  gap: calc(0.75 * var(--utility-gap));
+  padding: 8px var(--utility-gap);
+  white-space: nowrap;
+}
+.github,
+.menu {
+  justify-content: center;
+  width: 44px;
+  padding: 0;
+}
+.search-open kbd {
+  font:
+    800 var(--size-shortcut) Nunito,
+    sans-serif;
+  border-radius: var(--radius-shortcut);
+  background: var(--shortcut);
+  padding: 0.14em 0.45em;
+  margin-left: 0.35em;
+}
+.search-open kbd::before {
+  content: "Ctrl K";
+}
+.apple .search-open kbd::before {
+  content: "⌘ K";
+}
+.menu {
+  display: none;
+}
+footer.site-footer {
+  border-top: 0;
+  padding-block: 0;
+  background: var(--footer);
+  color: var(--paper);
+}
+.foot {
+  flex-wrap: wrap;
+  padding: 36px 0;
+  gap: clamp(8px, 5vw - 30px, 30px);
+  font-weight: 800;
+  font-size: clamp(var(--size-footer-small), 1.5vw, var(--size-footer));
+}
+.foot .brand {
+  width: clamp(90px, 13vw, 102px);
+  margin-right: auto;
+}
+.foot :is(a, button) {
+  min-height: 44px;
+  &:hover {
+    text-decoration: underline;
+  }
+}
+.top-link {
+  gap: 7px;
+}
+.mast .search-field input {
+  padding: 1px 2px;
+  border-radius: 0;
+  min-height: 0;
+  color: inherit;
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  box-shadow: none;
+}
+.search-field input::placeholder {
+  color: var(--contents);
+}
+.search-field input::-webkit-search-cancel-button {
+  display: none;
+}
+.search-field .search-clear {
+  width: auto;
+  padding-inline: 8px;
+  color: var(--text-link);
+  font-size: var(--size-label);
+  font-weight: 900;
+}
+.search-field input:placeholder-shown + .search-clear {
+  display: none;
+}
+.search-field:not(:focus-within) {
+  border-color: var(--panel-rule);
+}
+.search-status {
+  font-size: 0.87rem;
+  font-weight: 900;
+  padding: 18px 22px 10px;
+}
+.results {
+  overflow: auto;
+  max-height: 52dvh;
+  padding: 0 12px 12px;
+}
+.results a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+  gap: 10px;
+  font-weight: 900;
+  text-decoration: none;
+  padding: 14px 12px;
+  border-radius: var(--radius-chapter);
+  scroll-margin-block: 10px;
+}
+.results a:is(:hover, :focus-visible) {
+  background: var(--panel-hover);
+}
+.results a:focus-visible {
+  outline-offset: -2px;
+}
+.results small {
+  font-weight: 750;
+  color: var(--panel-detail);
+  text-align: right;
+}
+.results a:has(.excerpt) {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.results .excerpt {
+  flex-basis: 100%;
+  text-align: left;
+}
+
+/* Inner pages show the top of the same sky, cropped to the masthead. */
+.sky,
+.mast.inner {
+  background:
+    var(--drip, url(../assets/brand/drip.svg)) right max(-6.3vw, -110px) top /
+    min(34%, 620px) no-repeat,
+    var(--sky) top / 100% var(--sky-depth, 100%) no-repeat;
+}
+.sky::before,
+.mast.inner::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  background:
+    url(../assets/brand/comb-left.svg) left -3vw top -15px / min(20%, 328px)
+    no-repeat;
+  opacity: 0.78;
+}
+.mast.inner {
+  --drip: url(../assets/brand/drip.svg#no-drop);
+  --sky-depth: clamp(640px, 55vw, 824px);
+  /* The two edges of the hero wave are 9 units apart in a 96-unit viewBox. */
+  box-shadow: inset 0 calc(-9 * var(--wave-height) / 96) var(--shadow-mast);
+}
+
+@media (max-width: 860px) {
+  .menu {
+    display: flex;
+  }
+  .menu[aria-expanded="true"] .icon:first-child,
+  .menu[aria-expanded="false"] .icon:last-child {
+    display: none;
+  }
+  .mast nav {
+    display: none;
+    position: absolute;
+    top: calc(100% - 5px);
+    right: var(--gutter);
+    width: min(310px, 90vw);
+    max-height: calc(100dvh - var(--mast) - var(--consent-space, 0px));
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    padding: 12px;
+    gap: 4px;
+  }
+  .mast:has(.menu[aria-expanded="true"]) nav {
+    display: grid;
+  }
+  .mast nav a {
+    padding: 12px 16px;
+    border-radius: var(--radius-menu-item);
+    font-size: 1.08rem;
+  }
+  .mast nav a::after {
+    display: none;
+  }
+  .mast nav a[aria-current] {
+    background: var(--honey);
+  }
+  .mast nav a:hover {
+    background: var(--menu-hover);
+  }
+}
+@media (max-width: 720px) {
+  .foot {
+    justify-content: center;
+    gap: 0 1.25rem;
+    font-size: 0.98rem;
+    reading-flow: flex-visual;
+  }
+  .foot :is(.brand, .top-link) {
+    order: -1;
+  }
+  /* Start the wrapping links below the logo and Back to top. */
+  .foot::before {
+    content: "";
+    flex-basis: 100%;
+    height: 10px;
+  }
+  .sky,
+  .mast.inner {
+    --sky: radial-gradient(
+      ellipse 96% 76% at 50% 46%,
+      var(--sky-light),
+      var(--sky-mid) 72%,
+      var(--sea)
+    );
+    background-position:
+      right top,
+      top;
+    background-size:
+      65%,
+      100% var(--sky-depth, 100%);
+  }
+  .sky::before,
+  .mast.inner::before {
+    background-position: left -9vw top -15px;
+    background-size: 37%;
+  }
+  .mast.inner {
+    --sky-depth: 800px;
+  }
+}
+@media (max-width: 520px) {
+  .mast .brand {
+    width: clamp(78px, 22vw, 113px);
+  }
+  .search-open kbd {
+    display: none;
+  }
+}
+@media (max-width: 425px) {
+  .results a {
+    display: grid;
+    gap: 4px;
+  }
+  .results small {
+    text-align: left;
+  }
+}
+@media (max-width: 374px) {
+  .search-open {
+    width: 44px;
+    padding: 0;
+    justify-content: center;
+  }
+  .search-open span {
+    display: none;
+  }
+}
+@media (max-width: 360px) {
+  .foot {
+    font-size: var(--size-label);
+  }
+}
+html:not(.nav-pending, .has-nav) :is([data-site-search], .menu) {
+  display: none;
+}
+@media (max-width: 860px) {
+  html:not(.nav-pending, .has-nav) {
+    --mast: 126px;
+  }
+  html:not(.nav-pending, .has-nav) .mast-inner {
+    flex-wrap: wrap;
+  }
+  html:not(.nav-pending, .has-nav) .mast nav {
+    position: static;
+    display: flex;
+    order: 1;
+    justify-content: space-between;
+    width: 100%;
+    gap: 0;
+    padding: 0;
+  }
+  html:not(.nav-pending, .has-nav) .mast nav a {
+    font-size: var(--size-footer-small);
+    padding: 8px 3px;
+  }
+}

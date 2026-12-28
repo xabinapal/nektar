@@ -1,0 +1,298 @@
+/* The masthead scrolls with the page. Only the two guide rails stay in view. */
+html[data-theme] {
+  color-scheme: light;
+  scroll-padding-top: 0;
+  --sl-color-white: var(--ink);
+  --sl-color-text-accent: var(--article-link);
+  --sl-color-accent: var(--sea);
+  --sl-color-bg-inline-code: var(--inline-bg);
+  --sl-content-width: 100%;
+  --sl-main-pad: 0;
+  --sl-font: Nunito, sans-serif;
+  --sl-font-mono: var(--mono);
+  --sl-line-height: 1.53;
+}
+
+.reader .content-panel {
+  padding: 0;
+  border: none;
+}
+.reader .sl-heading-wrapper {
+  margin-bottom: 0;
+  padding: 0;
+}
+.reader {
+  --reader-top: calc(var(--mast) + var(--page-top));
+  --chapters-width: 224px;
+  display: grid;
+  grid-template-columns: var(--chapters-width) minmax(0, 1fr) 184px;
+  gap: clamp(36px, 4vw, 70px);
+  align-items: start;
+  margin-block: var(--page-top) 90px;
+}
+main {
+  min-width: 0;
+  max-width: 70ch;
+  font-size: var(--size-article);
+  font-weight: 600;
+  line-height: 1.67;
+  color: var(--body);
+}
+main h1,
+main h2 {
+  color: var(--ink);
+}
+main h1 {
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+.summary {
+  font-size: 1.16em;
+  color: var(--summary);
+  font-weight: 800;
+  line-height: 1.46;
+  margin-block: 18px 22px;
+}
+.sl-markdown-content > :is(h2, .sl-heading-wrapper) {
+  margin-top: 44px;
+}
+main h2 {
+  scroll-margin-top: 32px;
+  font-size: 1.8rem;
+  line-height: 1.09;
+}
+.sl-markdown-content > * + * {
+  margin-top: 17px;
+}
+main ol,
+main ul {
+  list-style: revert;
+  padding-left: 1.5em;
+}
+main li + li {
+  margin-top: 0.6em;
+}
+main li::marker {
+  font-weight: 950;
+  color: var(--marker);
+}
+main table {
+  display: table;
+  border-collapse: separate;
+  width: 100%;
+  line-height: 1.45;
+}
+main :is(th, td) {
+  border-color: var(--panel-rule);
+  padding: 10px 6px;
+}
+main th {
+  color: var(--summary);
+  font-weight: 900;
+}
+main :is(p, li) a,
+.turn a {
+  color: var(--article-link);
+  font-weight: 900;
+}
+main :not(pre) > code {
+  background: var(--inline-bg);
+  color: var(--inline-ink);
+  font-size: 0.85em;
+  border-radius: var(--radius-inline);
+  padding: 0.09em 0.25em;
+  overflow-wrap: anywhere;
+}
+main td code {
+  white-space: nowrap;
+}
+main strong,
+main dt {
+  font-weight: 900;
+}
+main dt code {
+  font-weight: 750;
+}
+main dd {
+  margin: 6px 0 19px;
+}
+.turn {
+  display: flex;
+  justify-content: space-between;
+  border-top: 2px solid var(--turn-rule);
+  margin-top: 60px;
+  padding-top: 24px;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.turn a {
+  text-decoration: none;
+}
+.turn a[rel="next"] {
+  margin-left: auto;
+  text-align: right;
+}
+.turn small {
+  display: block;
+  color: var(--turn-label);
+}
+.chapters,
+.contents {
+  --sticky-top: 36px;
+  position: sticky;
+  top: var(--sticky-top);
+  display: grid;
+  gap: 5px;
+  max-height: calc(
+    100dvh -
+    max(var(--sticky-top), var(--reader-top) - 8px) -
+    20px
+  );
+  overflow: auto;
+  padding: 8px;
+  margin: -8px;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+}
+.chapters h2 {
+  font-size: 1.72rem;
+  margin: 0 0 14px 12px;
+}
+.chapters a,
+.contents a {
+  text-decoration: none;
+  line-height: 1.35;
+}
+.chapters a {
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: 0.95rem;
+  font-weight: 850;
+  padding: 10px 12px 10px 20px;
+  border-radius: var(--radius-chapter);
+}
+.chapters summary,
+.chapters button {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 12px;
+  cursor: pointer;
+  font-weight: 950;
+  border-radius: var(--radius-chapter);
+}
+.chapters button,
+.chapters summary::-webkit-details-marker {
+  display: none;
+}
+.chapters .icon:last-child {
+  margin-left: auto;
+}
+.chapters details[open] > summary .icon,
+.chapters [aria-expanded="true"] .icon:last-child {
+  transform: rotate(180deg);
+}
+.chapters :is(summary, button, a):hover {
+  background: var(--chapter-hover);
+}
+.chapters a[aria-current] {
+  background: var(--honey);
+  font-weight: 950;
+}
+.contents h2 {
+  margin-bottom: 10px;
+  font-size: 1.29rem;
+}
+.contents a {
+  padding-block: calc(0.33em + 2.5px);
+  margin-block: -2.5px;
+  font-size: 0.9rem;
+  font-weight: 730;
+  color: var(--contents);
+}
+main :is(p, li) a:hover {
+  text-decoration-thickness: 2px;
+}
+.turn a:hover {
+  text-decoration: underline 2px;
+}
+
+.contents a:hover,
+.contents a[aria-current] {
+  color: var(--contents-active);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+}
+@media (max-width: 1160px) {
+  .reader {
+    grid-template-columns: var(--chapters-width) minmax(0, 1fr);
+    gap: 5%;
+  }
+  .contents {
+    display: none;
+  }
+}
+/* Only the two-column reader puts sticky chapter links behind the notice. */
+@media (860px < width <= 1160px) {
+  html.show--consent .chapters {
+    max-height: calc(100dvh - var(--sticky-top) - var(--consent-space) - 20px);
+  }
+}
+@media (max-width: 860px) {
+  .reader {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 34px;
+    margin-top: 30px;
+  }
+  .chapters {
+    position: static;
+    max-height: none;
+    width: min(100%, 70ch);
+    margin-inline: auto;
+    font-size: var(--size-article);
+    padding-inline: 0;
+    overflow: visible;
+  }
+  .chapters h2,
+  .nav-pending #guide,
+  .chapters button:enabled[aria-expanded="false"] + #guide {
+    display: none;
+  }
+  .nav-pending .chapters button,
+  .chapters button:enabled {
+    display: flex;
+    background: var(--chapter-hover);
+    font-size: var(--size-base);
+    line-height: 1.25;
+    text-align: left;
+  }
+  .reader main {
+    margin: auto;
+    width: 100%;
+  }
+}
+@media (max-width: 720px) {
+  .chapters,
+  main {
+    font-size: var(--size-article-mobile);
+  }
+  main table {
+    font-size: 0.94em;
+  }
+  main h2 {
+    font-size: var(--size-section-mobile);
+  }
+  .summary {
+    font-size: 1.08em;
+  }
+  .reader {
+    gap: 24px;
+    margin-block: 22px 56px;
+  }
+  .turn {
+    font-size: var(--size-footer);
+  }
+}
+.sl-markdown-content > .text-link {
+  margin-block: 7px -10px;
+}

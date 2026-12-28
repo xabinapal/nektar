@@ -1,0 +1,26 @@
+---
+title: Introduction
+description: Nektar connects Kubernetes services managed by Cilium to AWS Transit Gateway Connect.
+---
+
+import CtaLink from "../../../components/site/CtaLink.astro";
+
+## Why multiple paths?
+
+A client in AWS can reach a Kubernetes service through more than one gateway node. Each eligible node advertises the same service IP through Cilium’s BGP control plane.
+
+Nektar manages the Connect peers and the GRE tunnels on the nodes. Transit Gateway can then spread new connections across the available paths.
+
+<CtaLink class="text-link" to="/#how" label="Follow a packet" />
+
+## Follow a local request
+
+Start with a local kind cluster. The simulator stands in for Transit Gateway and a client sends a request to a sample service. You can follow the round trip without creating resources in AWS.
+
+<CtaLink to="/docs/quick-start/" label="Quick start" class="button honey" />
+
+## Explore the project
+
+- [Architecture](./architecture/) follows a request from a client to a pod and back.
+- [NektarTunnel](./tunnel/) shows the assignment a gateway node receives.
+- [Troubleshooting](./troubleshooting/) covers the checks between a ready tunnel and a working service.

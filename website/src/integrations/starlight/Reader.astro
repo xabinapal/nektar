@@ -1,0 +1,95 @@
+---
+import { BookOpen, ChevronDown } from "@lucide/astro";
+
+const { sidebar, headings } = Astro.locals.starlightRoute;
+const sections = headings.filter(({ depth }) => depth === 2);
+---
+
+<div class="wrap reader">
+  <nav class="chapters" aria-label="Documentation">
+    <h2>Docs</h2>
+    <button type="button" aria-controls="guide" aria-expanded="false" disabled>
+      <BookOpen class="icon" aria-hidden="true" />
+      Browse documentation
+      <ChevronDown class="icon" aria-hidden="true" />
+    </button>
+    <div id="guide">
+      {sidebar.map((group) => {
+        if (group.type !== "group") return null;
+        const pages = group.entries.filter((page) => page.type === "link");
+        return (
+          <details open={pages.some((page) => page.isCurrent)}>
+            <summary>
+              {group.label}
+              <ChevronDown class="icon" aria-hidden="true" />
+            </summary>
+            {pages.map((page) => (
+              <a
+                href={page.href}
+                aria-current={page.isCurrent ? "page" : undefined}
+              >
+                {page.label}
+              </a>
+            ))}
+          </details>
+        );
+      })}
+    </div>
+  </nav>
+  <slot />
+  {sections.length > 0 && (
+    <nav class="contents" aria-label="On this page">
+      <h2>On this page</h2>
+      {sections.map(({ slug, text }) => (
+        <a href={`#${slug}`}>{text}</a>
+      ))}
+    </nav>
+  )}
+</div>
+
+<script>
+const browse = document.querySelector<HTMLButtonElement>(".chapters button");
+if (browse) {
+  browse.disabled = false;
+  browse.addEventListener("click", () => {
+    browse.ariaExpanded = String(browse.ariaExpanded !== "true");
+  });
+}
+
+const reader = document.querySelector<HTMLElement>(".reader");
+const links = Array.from(
+  document.querySelectorAll<HTMLAnchorElement>(".contents a"),
+);
+const headings = Array.from(
+  document.querySelectorAll(".sl-markdown-content h2[id]"),
+);
+let current: HTMLAnchorElement | undefined;
+
+function updateReader() {
+  let index = headings.findLastIndex(
+    (heading) => heading.getBoundingClientRect().top <= 112,
+  );
+  // Several headings can share the last scroll position on a short page.
+  if (innerHeight + scrollY >= document.documentElement.scrollHeight - 4) {
+    const target = links.findIndex((link) => link.hash === location.hash);
+    if (target >= 0 && headings[target].getBoundingClientRect().top >= 0) {
+      index = target;
+    } else if (scrollY > 0) {
+      index = links.length - 1;
+    }
+  }
+  if (reader) {
+    const top = Math.max(0, reader.getBoundingClientRect().top);
+    reader.style.setProperty("--reader-top", `${top}px`);
+  }
+  const next = links[Math.max(index, 0)];
+  if (current === next) return;
+  current?.removeAttribute("aria-current");
+  next.setAttribute("aria-current", "location");
+  current = next;
+}
+updateReader();
+window.addEventListener("hashchange", updateReader);
+window.addEventListener("scroll", updateReader, { passive: true });
+window.addEventListener("resize", updateReader);
+</script>

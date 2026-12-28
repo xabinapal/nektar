@@ -1,0 +1,35 @@
+---
+title: Troubleshooting
+description: Check the local cluster, the tunnel and the service separately to find where a request stops.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+## Cluster or resources missing
+
+Start with the lab’s own kubeconfig. Check which nodes are ready and whether the operator pods are running.
+
+<Snippet code={`make dev-status
+kubectl --kubeconfig .local/kubeconfig get nodes`} />
+
+## Tunnel stays pending
+
+Look at the gateway conditions and the node assignments while the example is running.
+
+<Snippet code={`kubectl --kubeconfig .local/kubeconfig get nektargateways -A
+kubectl --kubeconfig .local/kubeconfig get nektartunnels`} />
+
+Compare the gateway’s node selection with the [tunnel assignment](../tunnel/#assignment).
+
+## Ready tunnel, failed request
+
+A configured interface is only one part of the path. Check that the service has an address and at least one ready endpoint.
+
+<Snippet code={`kubectl --kubeconfig .local/kubeconfig get services -A
+kubectl --kubeconfig .local/kubeconfig get endpointslices -A`} />
+
+Then compare the routes advertised by Cilium with the paths the client can use.
+
+## Start over
+
+If you need to rebuild the disposable lab, follow the [cleanup steps](../quick-start/#clean-up) before starting again.

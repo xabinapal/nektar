@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 450 400 180">
+  <defs>
+    <linearGradient id="honey" x1="0" x2="0.74" y1="0.1" y2="0.56">
+      <stop stop-color="#ffce36"/>
+      <stop offset="1" stop-color="#ffb309"/>
+    </linearGradient>
+  </defs>
+  <path fill="#094e50" opacity=".22" transform="translate(0 -10)" d="M-14 467 C47 470 61 537 110 537 C132 537 143 525 165 525 C213 525 204 597 260 603
+          C310 608.36 342 587 393 650 H-14 Z"/>
+  <path fill="#f99400" d="M-14 467 C47 470 61 537 110 537 C132 537 143 525 165 525 C213 525 204 597 260 603
+          C310 608.36 342 587 393 650 H-14 Z"/>
+  <path fill="url(#honey)" d="M-14 488 C49 489 59 548 110 548 C138 548 147 535 164 535 C205 535 192 611 259 615
+          C308 617.93 334 605 370 650 H-14 Z"/>
+</svg>

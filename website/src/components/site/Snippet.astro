@@ -1,0 +1,63 @@
+---
+import { CodeXml, Copy, Terminal } from "@lucide/astro";
+
+interface Props {
+  code: string;
+  label?: string;
+}
+
+const { code, label = "Shell" } = Astro.props;
+const Icon = label === "Shell" ? Terminal : CodeXml;
+const parts =
+  label === "Go"
+    ? [code.trim()]
+    : code.trim().split(label === "YAML" ? /^(\s*[\w-]+:)/gm : /^(\S+)/gm);
+---
+
+<div class="snippet not-content">
+  <div class="bar" data-pagefind-ignore data-llms-ignore>
+    <span><Icon class="icon" aria-hidden="true" /> {label}</span>
+    <button type="button" class="copy" aria-label="Copy code" disabled>
+      <span
+        ><Copy class="icon" aria-hidden="true" /><span aria-live="polite"
+          >Copy</span
+        ></span
+      >
+    </button>
+  </div>
+  <pre
+  ><code class={`language-${label.toLowerCase()}`}>{parts.map((part, i) => i % 2 ? <b>{part}</b> : part)}</code></pre>
+</div>
+
+<script>
+const scrollable = new ResizeObserver((entries) => {
+  for (const { target } of entries) {
+    if (target.scrollWidth > target.clientWidth)
+      target.setAttribute("tabindex", "0");
+    else target.removeAttribute("tabindex");
+  }
+});
+for (const snippet of document.querySelectorAll(".snippet")) {
+  const pre = snippet.querySelector("pre");
+  if (pre) scrollable.observe(pre);
+  const button = snippet.querySelector("button");
+  const label = snippet.querySelector("[aria-live]");
+  const code = snippet.querySelector("code");
+  if (!button || !label || !code) continue;
+  button.disabled = false;
+  let timer: ReturnType<typeof setTimeout>;
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      label.textContent = "Copied!";
+    } catch {
+      window.getSelection()?.selectAllChildren(code);
+      label.textContent = "Selected";
+    }
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      label.textContent = "Copy";
+    }, 2000);
+  });
+}
+</script>

@@ -4,7 +4,7 @@ project_name: nektar
 dist: dist/app
 
 git:
-  ignore_tags: ["chart-v*"]
+  ignore_tags: ["chart-v*", "website-v*"]
 
 builds:
   - &controller

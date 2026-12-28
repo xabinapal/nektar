@@ -1,0 +1,80 @@
+/* CookieConsent supplies the .cm (notice) and .pm (preferences) markup. */
+.mast:has(.menu[aria-expanded="true"]) nav,
+.mast .site-search-dialog,
+.cm,
+.pm {
+  color: var(--ink);
+  background: var(--paper);
+  border: 3px solid var(--ink);
+  border-radius: var(--radius-dialog);
+  box-shadow:
+    0 6px var(--ink),
+    0 16px var(--shadow-dialog);
+}
+.mast .site-search-dialog,
+.cm,
+.pm {
+  width: min(620px, 92vw);
+  max-width: 100%;
+  padding: 0;
+}
+.mast .site-search-dialog,
+.cm__body,
+.pm-wrapper {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.mast .site-search-dialog[open],
+.pm {
+  --panel-top: 12dvh;
+  display: flex;
+  flex-direction: column;
+  margin: var(--panel-top) auto 0;
+  max-height: calc(
+    100dvh -
+    var(--panel-top) -
+    var(--consent-space, 0px) -
+    24px
+  );
+}
+.mast .site-search-dialog::backdrop,
+.pm-overlay {
+  background: var(--panel-backdrop);
+}
+.search-field,
+.pm__header,
+.cm__title {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 15px 20px;
+  border-bottom: 2px solid var(--sea);
+}
+.search-field input,
+.pm__title,
+.cm__title {
+  font: inherit;
+  font-size: var(--size-emphasis);
+  font-weight: 800;
+}
+.search-field button,
+.pm__close-btn {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  margin-left: auto;
+  border-radius: var(--radius-chapter);
+}
+.search-field button:hover,
+.pm__close-btn:hover {
+  background: var(--panel-hover);
+}
+
+@media (max-height: 600px) {
+  .mast .site-search-dialog[open],
+  .pm {
+    --panel-top: 16px;
+  }
+}

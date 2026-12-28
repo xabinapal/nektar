@@ -1,0 +1,15 @@
+---
+const measurementId = import.meta.env.PUBLIC_GA_MEASUREMENT_ID?.trim() ?? "";
+---
+
+<div data-cookie-consent data-analytics-id={measurementId}></div>
+<script>
+import { setupConsent } from "../../lib/browser/cookie-consent";
+await setupConsent(({ modal }) => {
+  // Reverse the DOM order before CookieConsent records the first and last controls.
+  const actions = modal.querySelector(".cm__btns, .pm__footer");
+  actions?.replaceChildren(
+    ...Array.from(actions.querySelectorAll("button")).reverse(),
+  );
+});
+</script>

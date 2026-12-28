@@ -1,0 +1,23 @@
+@import "./consent-theme.css";
+
+html.show--consent {
+  --consent-space: calc(var(--consent-height, 0px) + 2rem);
+  scroll-padding-bottom: var(--consent-space);
+}
+
+#cc-main .cm__body {
+  max-height: 45dvh;
+  overflow-y: auto;
+}
+
+html.show--consent :is(.nav-sheet.is-open, .site-search-dialog) {
+  bottom: var(--consent-space);
+}
+
+html.show--consent .site-search-dialog {
+  max-height: min(40rem, calc(100dvh - var(--consent-space) - 2rem));
+}
+
+html.show--preferences {
+  overflow-y: hidden;
+}

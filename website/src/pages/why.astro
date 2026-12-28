@@ -1,0 +1,127 @@
+---
+import bee from "../assets/brand/bee.svg?url";
+import cilium from "../assets/brand/cilium.svg?url";
+import spark from "../assets/brand/gold-spark.svg?url";
+import gateway from "../assets/brand/transit-gateway.svg?url";
+import CtaLink from "../components/site/CtaLink.astro";
+import Site from "../layouts/Site.astro";
+---
+
+<Site
+  path="/why/"
+  title="Why Nektar?"
+  description="See how a private Kubernetes service can use several gateway nodes while clients keep a single IP address."
+>
+  <div class="wrap why">
+    <h1 class="rays">Why Nektar?</h1>
+    <div class="story">
+      <svg viewBox="0 0 600 440" aria-hidden="true">
+        <path
+          fill="none"
+          stroke="var(--route-line)"
+          stroke-width="5"
+          stroke-linecap="round"
+          stroke-dasharray="9 15"
+          d="M75 258C106 10 416 -36 526 182M75 258C187 481 505 410 526 182"
+        />
+        <image href={gateway} x="2" y="194" width="146" height="132" />
+        <image href={cilium} x="453" y="116" width="146" height="132" />
+        <image
+          href={bee}
+          x="190"
+          y="72"
+          width="220"
+          height="294"
+          transform="rotate(8 300 220)"
+        />
+        <image href={spark} x="120" y="20" width="32" height="42" />
+        <image href={spark} x="444" y="353" width="28" height="37" />
+        <image href={spark} x="482" y="347" width="15" height="20" />
+      </svg>
+      <div class="answer">
+        <h2>One IP, several paths</h2>
+        <p>
+          If your VPCs already share an AWS Transit Gateway, you can reach a
+          private Kubernetes service without adding a dedicated load balancer.
+        </p>
+        <p>
+          Nektar lets several gateway nodes advertise the same service IP.
+          Transit Gateway spreads new connections across those nodes, and Cilium
+          picks a ready pod.
+        </p>
+        <CtaLink
+          to="/docs/quick-start/"
+          label="Quick start"
+          class="button honey"
+        />
+      </div>
+    </div>
+  </div>
+</Site>
+
+<style>
+.why {
+  text-align: center;
+  padding-block: var(--page-top) clamp(48px, 4vw, 76px);
+}
+.story {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  gap: 7%;
+  margin-top: clamp(30px, 2.7vw, 46px);
+}
+.story svg {
+  display: block;
+  width: 100%;
+}
+.story path {
+  animation: travel 1.45s ease-out;
+}
+.answer,
+.explanation {
+  display: grid;
+  justify-items: start;
+  gap: 1em;
+  text-align: left;
+  font-size: var(--size-article);
+  text-wrap: pretty;
+}
+.answer {
+  max-width: 46ch;
+}
+.explanation {
+  max-width: 66ch;
+  margin: clamp(24px, 5vw, 72px) auto 0;
+  line-height: 1.67;
+}
+.explanation h2 {
+  margin-top: 1em;
+}
+.explanation p a {
+  color: var(--article-link);
+  font-weight: 900;
+}
+.why h2 {
+  font-size: clamp(
+    var(--size-section-mobile),
+    2.6vw,
+    var(--size-headline-small)
+  );
+}
+@media (max-width: 720px) {
+  .story {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    gap: 26px;
+    margin-top: 20px;
+  }
+  .story svg {
+    width: min(84%, 350px);
+  }
+  .answer,
+  .explanation {
+    font-size: var(--size-base);
+  }
+}
+</style>

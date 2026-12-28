@@ -2,10 +2,12 @@ name: ci
 
 on:
   pull_request:
+    paths-ignore: [website/**]
   push:
     branches: [main]
     paths-ignore:
       - simulator/**
+      - website/**
       - CHANGELOG.md
       - release-please-manifest.json
       - charts/nektar/CHANGELOG.md

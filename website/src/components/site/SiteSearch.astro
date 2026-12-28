@@ -1,0 +1,126 @@
+---
+import { getEntries } from "astro:content";
+import { Search, X } from "@lucide/astro";
+import { chapters } from "../../data/documentation";
+import { withBase } from "../../lib/urls";
+
+const docs = await getEntries(
+  chapters.map(({ id }) => ({ collection: "docs", id })),
+);
+---
+
+<div data-site-search>
+  <button
+    class="search-open"
+    type="button"
+    disabled
+    aria-label="Search docs"
+    aria-keyshortcuts="Control+K Meta+K"
+    aria-haspopup="dialog"
+  >
+    <Search class="icon" aria-hidden="true" /><span>Search docs</span>
+    <kbd aria-hidden="true"></kbd>
+  </button>
+  <dialog class="site-search-dialog" aria-label="Search documentation">
+    <div class="search-field">
+      <Search class="icon" aria-hidden="true" />
+      <input
+        type="search"
+        aria-label="Search terms"
+        placeholder="Search docs"
+        autocomplete="off"
+      >
+      <button class="search-clear" type="button" aria-label="Clear search">
+        Clear
+      </button>
+      <button
+        class="search-close"
+        type="button"
+        aria-label="Close search"
+        data-search-close
+      >
+        <X class="icon" aria-hidden="true" />
+      </button>
+    </div>
+    <p
+      class="search-status"
+      role="status"
+      data-empty="No results. Try “tunnel”, “kind” or “BGP”."
+      data-error="Search is unavailable. Browse the documentation below."
+      data-preview="Full search is available in a production build."
+    >
+      Browse documentation
+    </p>
+    <div class="results" data-search-results>
+      {docs.map((doc, index) => (
+        <a href={withBase(`/${doc.id}/`, import.meta.env.BASE_URL)}>
+          {doc.data.title}
+          <small>{chapters[index].label}</small>
+        </a>
+      ))}
+    </div>
+  </dialog>
+</div>
+
+<script>
+import { excerptText, setupSearch } from "../../lib/browser/site-search";
+
+type Match = {
+  url: string;
+  title: string;
+  excerpt: string;
+};
+
+function resultLink(match: Match, chapter: string) {
+  const link = document.createElement("a");
+  link.href = match.url;
+  link.textContent = match.title;
+  const source = document.createElement("small");
+  source.textContent = chapter === match.title ? "Documentation" : chapter;
+  const excerpt = document.createElement("small");
+  excerpt.className = "excerpt";
+  excerpt.textContent = excerptText(match.excerpt);
+  link.append(source, excerpt);
+  return link;
+}
+
+const search = setupSearch((page) => {
+  const title = page.meta.title || "Documentation";
+  const sections = page.sub_results?.length
+    ? page.sub_results
+    : [{ ...page, title }];
+  return sections.map((section) => resultLink(section, title));
+});
+
+if (search) {
+  const { dialog, input, results, update } = search;
+  const clear = () => {
+    input.value = "";
+    update();
+  };
+  dialog.addEventListener("close", clear);
+  dialog.querySelector(".search-clear")?.addEventListener("click", () => {
+    clear();
+    input.focus();
+  });
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog || (event.target as Element).closest("a"))
+      dialog.close();
+  });
+  dialog.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      dialog.close();
+      return;
+    }
+    const links = Array.from(results.querySelectorAll("a"));
+    if (event.key === "Enter" && event.target === input) links[0]?.click();
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const index = links.indexOf(document.activeElement as HTMLAnchorElement);
+      const next = index + (event.key === "ArrowDown" ? 1 : -1);
+      (links[next] ?? input).focus();
+    }
+  });
+}
+</script>

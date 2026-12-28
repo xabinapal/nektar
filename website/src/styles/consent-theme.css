@@ -1,0 +1,221 @@
+/* CookieConsent controls visibility, focus and the selected categories. */
+.cm {
+  position: fixed;
+  inset: auto 0 24px;
+  z-index: 4;
+  margin: auto;
+  overflow: hidden;
+}
+
+/* The notice receives focus on load. Only its controls need a focus ring. */
+.cm:focus {
+  outline: none;
+}
+.pm-wrapper,
+.pm-overlay {
+  position: fixed;
+  inset: 0;
+}
+.pm-wrapper {
+  z-index: 20;
+}
+html:not(.show--consent) .cm-wrapper,
+html:not(.show--preferences) .pm-wrapper,
+.pm__section-desc-wrapper[aria-hidden="true"] {
+  display: none;
+}
+.pm {
+  position: relative;
+}
+.pm__title {
+  border-radius: var(--radius-control);
+}
+.pm__body,
+.cm__desc {
+  padding: 18px 20px;
+}
+.pm__body {
+  overflow: auto;
+}
+.cm__desc,
+.pm__section-desc {
+  color: var(--panel-detail);
+  font-size: var(--size-control);
+  font-weight: 750;
+}
+#cc-main svg {
+  display: block;
+  width: 1.24em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.cm__btns,
+.pm__footer {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 16px 20px 24px;
+  border-top: 2px solid var(--panel-rule);
+}
+.cm__btn,
+.pm__btn {
+  min-height: 46px;
+  padding: 9px 6px;
+  font-size: var(--size-control);
+}
+
+.pm__section-title {
+  font-weight: 900;
+}
+.pm__section-toggles {
+  display: grid;
+  gap: 12px;
+}
+.pm__section--toggle {
+  border: 2px solid var(--ink);
+  border-radius: var(--radius-note);
+  overflow: hidden;
+}
+.pm__section-title-wrapper {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+button.pm__section-title {
+  flex: 1;
+  min-height: 48px;
+  margin: 4px;
+  padding: 10px 4px 10px 42px;
+  border-radius: var(--radius-chapter);
+  text-align: left;
+}
+button.pm__section-title:is(:hover, :focus-visible) {
+  background: var(--panel-hover);
+  outline-offset: -3px;
+  box-shadow: none;
+}
+.pm__section-arrow {
+  position: absolute;
+  left: 16px;
+  pointer-events: none;
+  font-size: var(--size-label);
+}
+.pm__section-title[aria-expanded="true"] + .pm__section-arrow {
+  transform: rotate(180deg);
+}
+.pm__section-desc-wrapper {
+  padding: 14px 16px;
+  border-top: 2px solid var(--panel-rule);
+}
+
+.section__toggle-wrapper {
+  display: grid;
+  place-items: center;
+  position: relative;
+  align-self: stretch;
+  width: 56px;
+  cursor: pointer;
+}
+.section__toggle {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  margin: 0;
+  border: 2px solid var(--ink);
+  border-radius: var(--radius-control);
+  background: var(--cream);
+  cursor: inherit;
+}
+.section__toggle:checked {
+  background: var(--honey);
+}
+.section__toggle:disabled {
+  background: var(--shortcut);
+  cursor: not-allowed;
+}
+.toggle__icon {
+  position: absolute;
+  pointer-events: none;
+}
+.section__toggle:disabled + .toggle__icon {
+  color: var(--contents);
+}
+.toggle__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.toggle__icon-off,
+.section__toggle:not(:checked) + .toggle__icon {
+  display: none;
+}
+
+.pm__section-table {
+  margin-top: 12px;
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: var(--size-label);
+}
+.pm__table-caption,
+.pm__table-th {
+  text-align: left;
+  font-weight: 900;
+}
+.pm__table-td,
+.pm__table-th {
+  padding: 6px 8px 6px 0;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.pm__table-th:nth-child(3) {
+  width: 34%;
+}
+.pm__table-td {
+  border-top: 1px solid var(--panel-rule);
+  text-wrap: pretty;
+}
+/* On short screens scroll the whole dialog so the actions don't crowd the text. */
+@media (max-height: 40rem) {
+  .pm {
+    overflow-y: auto;
+  }
+  .pm__body {
+    flex: none;
+    overflow: visible;
+  }
+  .cm__desc {
+    padding-block: 8px;
+  }
+}
+@media (max-width: 650px) {
+  .cm__btns,
+  .pm__footer {
+    gap: 8px;
+    padding-inline: 10px;
+  }
+  .cm__btn,
+  .pm__btn {
+    padding-inline: 3px;
+    font-size: clamp(var(--size-shortcut), 4vw, var(--size-label));
+  }
+  .pm__table-head {
+    display: none;
+  }
+  .pm__table-td {
+    display: grid;
+    grid-template-columns: 5em 1fr;
+    gap: 8px;
+  }
+  .pm__table-td::before {
+    content: attr(data-column);
+    font-weight: 900;
+  }
+}

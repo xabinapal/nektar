@@ -56,7 +56,7 @@ jobs:
               exit 0
             fi
             test -n "$parent" || break
-            git diff --quiet "$parent" "$candidate" -- . ':(exclude)simulator' \
+            git diff --quiet "$parent" "$candidate" -- . ':(exclude)simulator' ':(exclude)website' \
               ':(exclude)CHANGELOG.md' ':(exclude)release-please-manifest.json' \
               ':(exclude)charts/nektar/CHANGELOG.md' ':(exclude)charts/release-please-manifest.json' || break
           done < <(git rev-list --first-parent --parents HEAD)
@@ -83,6 +83,7 @@ jobs:
           permission-pull-requests: write
           permission-issues: write
       - name: create release and tag
+        id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           token: ${{ steps.app-token.outputs.token }}
@@ -90,6 +91,12 @@ jobs:
           config-file: ${{ env.PREFIX }}release-please-config.json
           manifest-file: ${{ env.PREFIX }}release-please-manifest.json
           skip-github-pull-request: true
+      - name: reserve latest for application releases
+        if: steps.release.outputs['charts/nektar--release_created'] == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.release.outputs['charts/nektar--tag_name'] }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest=false
 
   publish-application:
     name: publish controller and agent

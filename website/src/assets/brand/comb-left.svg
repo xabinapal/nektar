@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 258 370">
+  <defs>
+    <path id="wax" d="M-23 -47.63 H23 Q27.5 -47.63 29.75 -43.73 L52.75 -3.9 Q55 0 52.75 3.9 L29.75 43.73
+            Q27.5 47.63 23 47.63 H-23 Q-27.5 47.63 -29.75 43.73 L-52.75 3.9 Q-55 0 -52.75 -3.9
+            L-29.75 -43.73 Q-27.5 -47.63 -23 -47.63 Z"/>
+  </defs>
+  <g transform="translate(-1 3) rotate(-7) scale(0.97)">
+    <use xlink:href="#wax" x="0" y="0" fill="#d3faea" opacity=".19"/>
+    <use xlink:href="#wax" x="0" y="103.92" fill="none" stroke="#dcfff3" stroke-width="2.8" opacity=".46"/>
+    <use xlink:href="#wax" x="0" y="207.85" fill="#065765" opacity=".23"/>
+    <use xlink:href="#wax" x="90" y="51.96" fill="#065765" opacity=".23"/>
+    <use xlink:href="#wax" x="90" y="155.88" fill="#d2ffe3" opacity=".14"/>
+    <use xlink:href="#wax" x="180" y="0" fill="none" stroke="#dcfff3" stroke-width="2.8" opacity=".46"/>
+    <use xlink:href="#wax" x="0" y="311.77" fill="none" stroke="#dcfff3" stroke-width="2.8" opacity=".46"/>
+  </g>
+</svg>

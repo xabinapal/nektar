@@ -1,0 +1,50 @@
+---
+title: Quick start
+description: Follow a request from a simulated Transit Gateway to a Kubernetes service on your machine.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+## Prepare your machine
+
+This example uses a disposable kind cluster. Start in the root of the Nektar checkout, next to the repository’s `Makefile`.
+
+Check your development tools and make sure Docker is running.
+
+<Snippet code={`command -v go make docker
+command -v kubectl helm jq
+docker info`} />
+
+<aside class="note"><strong>Before setup</strong> The lab uses a cluster named <code>nektar</code>. Check for an existing cluster with that name before starting.</aside>
+
+## Create the cluster
+
+Start the local environment from the repository root.
+
+<Snippet code="make dev-up" />
+
+The default lab has two nodes. The first run downloads the cluster images, installs Cilium and loads the locally built Nektar components.
+
+## Inspect the lab
+
+Check the nodes and operator pods. The local cluster uses its own kubeconfig in `.local/kubeconfig`.
+
+<Snippet code="make dev-status" />
+
+Wait for the pods to become ready before starting the traffic test.
+
+## Check the round trip
+
+The test creates a gateway against the simulator. A client on a separate network sends TCP and UDP traffic to a sample service.
+
+<Snippet code="make test-kind" />
+
+If a request times out, check the [service and its endpoints](../troubleshooting/#ready-tunnel-failed-request) before rebuilding the cluster.
+
+## Clean up
+
+When you’re finished, remove the disposable lab. This deletes the local cluster and its workloads.
+
+<Snippet code="make dev-down" />
+
+Read [Architecture](../architecture/) to follow a packet through the tunnel.
