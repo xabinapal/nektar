@@ -2,10 +2,12 @@
 
 import json
 import os
+from contextlib import suppress
 
-from botocore.exceptions import ClientError
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
-from lab import PREFIX, attempt, required, tags, wait
+from lab import PREFIX, attempt, rejected, required, tags, wait
 
 SSM = "AmazonSSMManagedInstanceCore"
 CNI = "AmazonEKS_CNI_Policy"
@@ -41,6 +43,22 @@ def allow(actions, resources="*", **conditions):
 
 def create(lab):
     iam = lab.aws.client("iam")
+    once = lab.aws.client("iam", config=Config(retries={"total_max_attempts": 1}))
+    state = lab.read()
+
+    def create_once(kind, name, call, **args):
+        state["pendingIAM"] = [kind, name]
+        lab.save(state)
+        try:
+            call(**args)
+        except (BotoCoreError, ClientError) as error:
+            if rejected(error):
+                del state["pendingIAM"]
+                lab.save(state)
+            raise
+        del state["pendingIAM"]
+        lab.save(state)
+
     caller = lab.aws.client("sts").get_caller_identity()
     boundary = os.getenv("ACCEPTANCE_BOUNDARY")
     for role, policies in roles(lab.platform).items():
@@ -54,8 +72,11 @@ def create(lab):
         if role == "controller":
             trust["Principal"] = {"AWS": caller["Account"]}
             trust["Condition"] = {"StringEquals": {"aws:userid": caller["UserId"]}}
-        ownership = lab.spec("role", role)[0]["Tags"]
-        iam.create_role(
+        ownership = lab.tag_list(role)
+        create_once(
+            "Role",
+            name,
+            once.create_role,
             RoleName=name,
             AssumeRolePolicyDocument=document(trust),
             Tags=ownership,
@@ -73,12 +94,19 @@ def create(lab):
                 ),
             )
         if profile(lab.platform, role):
-            iam.create_instance_profile(InstanceProfileName=name, Tags=ownership)
+            create_once(
+                "InstanceProfile",
+                name,
+                once.create_instance_profile,
+                InstanceProfileName=name,
+                Tags=ownership,
+            )
             iam.add_role_to_instance_profile(InstanceProfileName=name, RoleName=name)
+    return caller["UserId"]
 
 
 def put_controller_policy(lab, uid, net):
-    """Scope Connect operations to the worker transport, cluster and chosen tables."""
+    """Scope Connect operations to both node transports, the cluster and the selected tables."""
     prefix = f"arn:aws:ec2:{lab.aws.region_name}:{required('ACCEPTANCE_ACCOUNT')}:"
     connection = [
         prefix + "transit-gateway-" + kind + "/*" for kind in ("attachment", "connect-peer")
@@ -108,7 +136,10 @@ def put_controller_policy(lab, uid, net):
         # EC2 also authorizes the existing transport, which has no creation request tags.
         allow(
             ["CreateTransitGatewayConnect"],
-            prefix + "transit-gateway-attachment/" + net["nodes"]["attachment"],
+            [
+                prefix + "transit-gateway-attachment/" + s["transport"]
+                for s in net["sides"].values()
+            ],
         ),
         allow(
             ["CreateTransitGatewayConnect", "CreateTransitGatewayConnectPeer"],
@@ -137,7 +168,11 @@ def put_controller_policy(lab, uid, net):
         ),
         allow(
             routes,
-            [prefix + "transit-gateway-route-table/" + net[k] for k in ("return", "allowed")],
+            [
+                prefix + "transit-gateway-route-table/" + s[k]
+                for s in net["sides"].values()
+                for k in ("return", "allowed")
+            ],
         ),
     )
     lab.aws.client("iam").put_role_policy(
@@ -154,19 +189,27 @@ def assume_controller(lab):
 def destroy(lab, errors, client_only=False):
     iam = lab.aws.client("iam")
 
+    state = lab.read()
+
     def get(call, key, role, **args):
+        pending = state.get("pendingIAM") == [key, f"{lab.name}-{role}"]
         try:
             item = call(**args)[key]
         except iam.exceptions.NoSuchEntityException:
+            if pending:
+                raise RuntimeError(f"Unconfirmed IAM {key} for {role}") from None
             return None
-        expected = tags(lab.spec("role", role)[0])
-        if not expected.items() <= tags(item).items():
+        if not lab.role_tags(role).items() <= tags(item).items():
             raise ValueError(f"Unverified {key} ownership for {role}")
+        if pending:
+            del state["pendingIAM"]
+            lab.save(state)
         return item
 
     def delete(role, policies):
         name = f"{lab.name}-{role}"
         obj = get(iam.get_role, "Role", role, RoleName=name)
+        group = None
         if profile(lab.platform, role):
             args = {"InstanceProfileName": name}
             group = get(iam.get_instance_profile, "InstanceProfile", role, **args)
@@ -178,19 +221,15 @@ def destroy(lab, errors, client_only=False):
                 iam.delete_instance_profile(**args)
         if obj:
             for policy in policies:
-                try:
+                with suppress(iam.exceptions.NoSuchEntityException):
                     iam.detach_role_policy(RoleName=name, PolicyArn=POLICY + policy)
-                except iam.exceptions.NoSuchEntityException:
-                    pass
             if role in ("nodes", "controller"):
-                try:
+                with suppress(iam.exceptions.NoSuchEntityException):
                     iam.delete_role_policy(
                         RoleName=name, PolicyName="eni" if role == "nodes" else "connect"
                     )
-                except iam.exceptions.NoSuchEntityException:
-                    pass
             iam.delete_role(RoleName=name)
-        return not obj
+        return not obj and not group
 
     def drain(role, policies):
         try:

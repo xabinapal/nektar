@@ -2,9 +2,13 @@
 
 import json
 import re
+import shlex
+import subprocess
+from base64 import b64decode
+from uuid import uuid4
 
-from compute import K8S, command, ingress, launch, local, ready
-from lab import filters
+from compute import K8S, command, ingress, instances, launch, local, ready, role
+from lab import filters, on_exit
 
 INSTALL = f"""
 cloud-init status --wait >/dev/null
@@ -36,11 +40,13 @@ def start(lab, net, ubuntu):
     workers = [
         launch(lab, f"worker-{i}", subnet, ubuntu) for i, subnet in enumerate(net["subnets"])
     ]
-    nodes = ready(lab, 4)
+    nodes = ready(lab)
     control = next(i for i in nodes if i["InstanceId"] == master)
     public = control["PublicIpAddress"]
     private = control["PrivateIpAddress"]
+    lab.step("installing kubeadm and containerd")
     command(lab, [master, *workers], INSTALL, timeout=600)
+    lab.step("initializing kubeadm control plane", instance=master)
     command(
         lab,
         [master],
@@ -56,42 +62,65 @@ kubeadm init --apiserver-cert-extra-sans={public} --skip-phases=addon/kube-proxy
 
 
 def join(lab, master, workers):
+    lab.step("joining kubeadm workers", instances=workers)
     instruction = command(lab, [master], "kubeadm token create --ttl 10m --print-join-command")[0]
     if not re.fullmatch(
         r"kubeadm join [0-9.]+:6443 --token [a-z0-9.]+\s+--discovery-token-ca-cert-hash sha256:[0-9a-f]{64}",
         instruction,
     ):
         raise RuntimeError("Unexpected kubeadm join command")
-    try:
+    with on_exit(command, lab, [master], "kubeadm token delete " + instruction.split()[4]):
         command(lab, workers, instruction)
-    finally:
-        command(lab, [master], "kubeadm token delete " + instruction.split()[4])
 
 
-def configure(lab, master, public):
+def ensure_access(lab, state):
+    config = json.loads((lab.path / "kubeconfig").read_text())
+    certificate = config["users"][0]["user"]["client-certificate-data"]
+    try:
+        local(
+            "openssl", "x509", "-noout", "-checkend", "3600", input=b64decode(certificate).decode()
+        )
+        return
+    except subprocess.CalledProcessError:
+        pass
+    controls = [i for i in instances(lab) if role(i) == "control"]
+    if (
+        len(controls) != 1
+        or controls[0]["InstanceId"] != state["control"]
+        or controls[0]["VpcId"] != state["network"]["nodes"]["vpc"]
+    ):
+        raise ValueError("Unexpected kubeadm control plane")
+    ca = config["clusters"][0]["cluster"]["certificate-authority-data"]
+    configure(lab, state["control"], controls[0]["PublicIpAddress"], ca)
+
+
+def configure(lab, master, public, expected_ca=None):
     # Only public material crosses SSM. The private key stays in the per-run directory.
-    csr = local(
-        "openssl",
-        "req",
-        "-new",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
-        "-nodes",
-        "-keyout",
-        lab.path / "client.key",
-        "-subj",
-        "/CN=acceptance/O=kubeadm:cluster-admins",
-    )
+    key = lab.path / "client.key"
+    if expected_ca is None:
+        args = [
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            key,
+        ]
+        check_ca = ""
+    else:
+        args = ["-key", key]
+        check_ca = f'test "$ca" = {shlex.quote(expected_ca)} || {{ echo "Kubeadm CA changed" >&2; exit 1; }}'
+    csr = local("openssl", "req", "-new", *args, "-subj", "/CN=acceptance/O=kubeadm:cluster-admins")
     ca, cert = command(
         lab,
         [master],
         f"""
 cd /etc/kubernetes/pki
-base64 -w0 ca.crt
-echo
-openssl x509 -req -CA ca.crt -CAkey ca.key -set_serial 0x{lab.id} -days 1 <<'CSR' | base64 -w0
+ca=$(base64 -w0 ca.crt)
+{check_ca}
+echo "$ca"
+openssl x509 -req -CA ca.crt -CAkey ca.key -set_serial 0x{uuid4().hex} -days 1 <<'CSR' | base64 -w0
 {csr.strip()}
 CSR
 """,
@@ -114,4 +143,6 @@ CSR
         ],
         "contexts": [{"name": "lab", "context": {"cluster": "lab", "user": "runner"}}],
     }
-    (lab.path / "kubeconfig").write_text(json.dumps(config))
+    tmp = lab.path / "kubeconfig.tmp"
+    tmp.write_text(json.dumps(config))
+    tmp.replace(lab.path / "kubeconfig")

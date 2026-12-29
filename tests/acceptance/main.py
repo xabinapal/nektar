@@ -8,12 +8,13 @@ import sys
 from contextlib import contextmanager, nullcontext
 
 import cleanup
+import cluster
 import compute
 import deploy
 import iam
 import network
 import scenarios
-from lab import RUNS, Lab, discover, required, session
+from lab import RUNS, Lab, discover, on_exit, required, session
 
 
 @contextmanager
@@ -27,30 +28,32 @@ def lock():
 def create(aws, platform, keep):
     lab = Lab.new(aws, platform)
     compute.runner()
-    tools = [
-        "make",
-        "docker",
-        "helm",
-        "kubectl",
-        "jq",
-        "git",
-        "aws" if platform == "eks" else "openssl",
-    ]
-    for name in tools:
+    platform_tool = "aws" if platform == "eks" else "openssl"
+    for name in ("make", "docker", "helm", "kubectl", "jq", "git", platform_tool):
         if not shutil.which(name):
             raise ValueError(f"Missing {name}")
-    bundle = deploy.build(lab)
     ready = False
-    try:
+
+    def teardown():
+        if not ready and lab.gateways:
+            cleanup.down(lab)
+
+    with lab.report_progress(), on_exit(teardown):
+        bundle = deploy.build(lab)
+        lab.step("creating Transit Gateways and VPCs")
         net = network.create(lab)
-        iam.create(lab)
+        lab.step("creating IAM roles and instance profiles")
+        runner = iam.create(lab)
         try:
-            state = compute.bootstrap(lab, net)
+            lab.step("launching cluster and clients", platform=lab.platform)
+            state = cluster.bootstrap(lab, net)
         except Exception:
-            compute.diagnose(lab)
+            lab.step("collecting cluster diagnostics")
+            cluster.diagnose(lab)
             raise
         state["network"] = net
-        deploy.prepare(lab, net)
+        state["runner"] = runner
+        deploy.prepare(lab, state)
         deploy.install(lab, state, bundle)
         if keep:
             lab.record("ready")
@@ -58,9 +61,6 @@ def create(aws, platform, keep):
         else:
             scenarios.run(lab, state, bundle)
             lab.record("scenarios passed")
-    finally:
-        if not ready and lab.tgw:
-            cleanup.down(lab)
 
 
 def main(action):
@@ -79,35 +79,36 @@ def main(action):
     lab = discover(session())
     if action == "list":
         if lab:
-            print(lab.id, lab.platform, lab.tgw)
+            print(lab.id, lab.platform, lab.gateways)
         return
     if not lab:
         raise ValueError("No AWS lab found")
     if action == "status":
-        print(lab.id, lab.platform, lab.tgw)
+        print(lab.id, lab.platform, lab.gateways)
         print({k: len(v) for k, v in network.inventory(lab).items()})
         print([(i["InstanceId"], i["State"]["Name"]) for i in compute.instances(lab)])
         if (lab.path / "kubeconfig").exists():
-            compute.kubectl(
+            cluster.kubectl(
                 lab, "get", "nodes,nektargateways,nektartunnels", "-o", "wide", capture=False
             )
         return
-    with lock():
+    with lock(), lab.report_progress():
         if action == "down":
             cleanup.down(lab)
             return
+        lab.step("checking lab identities")
         state = cleanup.load_state(lab)
+        cleanup.clear_fault(lab, state)
         if action == "test":
             scenarios.run(lab, state)
             lab.record("scenarios passed")
         elif action == "renew":
-            deploy.renew(lab)
+            deploy.renew(lab, state)
         elif action == "deploy":
             bundle = deploy.build(lab)
-            running = compute.kubectl(
-                lab, "get", scenarios.GATEWAY, "--ignore-not-found", "-o", "name"
-            )
-            with scenarios.continuous(lab, state) if running else nullcontext():
+            deploy.ensure_session(lab, state, 25)
+            running = cluster.kubectl(lab, "get", "nektargateways", "-o", "name")
+            with scenarios.continuous(lab, state, shared_fault=True) if running else nullcontext():
                 deploy.install(lab, state, bundle)
                 if running:
                     scenarios.convergence(lab, state)

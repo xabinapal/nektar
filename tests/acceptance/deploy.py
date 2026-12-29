@@ -6,13 +6,14 @@ import json
 import shutil
 import subprocess
 from base64 import b64encode
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from shlex import quote
 from uuid import uuid4
 
 import iam
-from compute import command, get, kubectl, local
-from lab import PREFIX, ROOT
+from cluster import get, install_chart, kubectl
+from compute import command, local
+from lab import PREFIX, ROOT, on_exit
 
 NAMESPACE = "nektar-system"
 COMPONENTS = ("controller", "agent")
@@ -24,6 +25,7 @@ CREDENTIALS = {
 
 
 def build(lab, platform="linux/amd64"):
+    lab.step("building images and chart", platform=platform)
     revision = local("git", "rev-parse", "HEAD").strip()
     version = f"dev-{revision[:10]}-{uuid4().hex[:8]}"
     date = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -84,9 +86,24 @@ done
 """
 
 
+def transfer(lab, name, archive, sha):
+    # kubectl can exit successfully after a truncated stdin stream.
+    args = ("exec", "-i", name, "--", "sh", "-ec", "cat > /archive && sha256sum /archive")
+    for _ in range(3):
+        try:
+            with archive.open("rb") as stream:
+                sent = kubectl(lab, *args, stdin=stream, timeout=150)
+        except subprocess.CalledProcessError:
+            continue
+        if sent.split() == [sha, "/archive"]:
+            return
+    raise RuntimeError(f"Image transfer failed in pod {name}")
+
+
 def load(lab, workers, bundle):
     version, _, archive, sha = bundle
     for node, instance in workers.items():
+        lab.step("loading images on worker", node=node)
         name = "import-" + uuid4().hex[:12]
         file = f"/var/tmp/{lab.name}-{name}.gz"
         pod = {
@@ -118,37 +135,12 @@ def load(lab, workers, bundle):
             },
         }
         try:
-            try:
-                kubectl(lab, "create", "-f", "-", stdin=json.dumps(pod))
+            with on_exit(
+                kubectl, lab, "delete", "pod", name, "--ignore-not-found", "--timeout=30s"
+            ):
+                kubectl(lab, "create", "-f", "-", input=json.dumps(pod))
                 kubectl(lab, "wait", "--for=condition=Ready", "pod/" + name, "--timeout=2m")
-                # kubectl can exit successfully after a truncated stdin stream.
-                for _ in range(3):
-                    with archive.open("rb") as stream:
-                        sent = subprocess.run(
-                            [
-                                "kubectl",
-                                "--kubeconfig",
-                                lab.path / "kubeconfig",
-                                "exec",
-                                "-i",
-                                name,
-                                "--",
-                                "sh",
-                                "-ec",
-                                "cat > /archive && sha256sum /archive",
-                            ],
-                            check=False,
-                            stdin=stream,
-                            timeout=150,
-                            stdout=subprocess.PIPE,
-                            text=True,
-                        )
-                    if sent.returncode == 0 and sent.stdout.split() == [sha, "/archive"]:
-                        break
-                else:
-                    raise RuntimeError(f"Image transfer failed on {node}")
-            finally:
-                kubectl(lab, "delete", "pod", name, "--ignore-not-found", "--timeout=30s")
+                transfer(lab, name, archive, sha)
         except BaseException:
             command(lab, [instance], "rm -f " + file)
             raise
@@ -170,13 +162,18 @@ def values(version, region):
     return result
 
 
-def prepare(lab, net):
+def prepare(lab, state):
     uid = get(lab, "namespace", "kube-system")["metadata"]["uid"]
-    lab.ec2.create_tags(Resources=[lab.tgw], Tags=[{"Key": PREFIX + "cluster-uid", "Value": uid}])
-    iam.put_controller_policy(lab, uid, net)
+    lab.ec2.create_tags(
+        Resources=list(lab.gateways.values()), Tags=[{"Key": PREFIX + "cluster-uid", "Value": uid}]
+    )
+    state["cluster"] = uid
+    lab.save(state)
+    iam.put_controller_policy(lab, uid, state["network"])
     namespace = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}
-    kubectl(lab, "apply", "--server-side", "-f", "-", stdin=json.dumps(namespace))
-    controller_session(lab)
+    kubectl(lab, "apply", "--server-side", "-f", "-", input=json.dumps(namespace))
+    state["controllerExpires"] = controller_session(lab)
+    lab.save(state)
 
 
 def controller_session(lab):
@@ -187,38 +184,38 @@ def controller_session(lab):
         "metadata": {"name": "controller-aws", "namespace": NAMESPACE},
         "data": {k: b64encode(credentials[v].encode()).decode() for k, v in CREDENTIALS.items()},
     }
-    kubectl(lab, "apply", "--server-side", "-f", "-", stdin=json.dumps(secret))
-    lab.record("controller session", expires=credentials["Expiration"].isoformat())
+    kubectl(lab, "apply", "--server-side", "-f", "-", input=json.dumps(secret))
+    expires = credentials["Expiration"].isoformat()
+    lab.record("controller session", expires=expires)
+    return expires
 
 
-def renew(lab):
-    controller_session(lab)
+def renew(lab, state):
+    if lab.aws.client("sts").get_caller_identity()["UserId"] != state["runner"]:
+        raise ValueError("Use the original AWS identity and role session name to renew")
+    expires = controller_session(lab)
     workload = "deployment/nektar-controller"
+    lab.step("rolling out controller credentials")
     kubectl(lab, "-n", NAMESPACE, "rollout", "restart", workload)
     kubectl(lab, "-n", NAMESPACE, "rollout", "status", workload, "--timeout=3m")
+    state["controllerExpires"] = expires
+    lab.save(state)
+
+
+def ensure_session(lab, state, minutes):
+    if datetime.fromisoformat(state["controllerExpires"]) < datetime.now(UTC) + timedelta(
+        minutes=minutes
+    ):
+        renew(lab, state)
 
 
 def install(lab, state, bundle):
     version, chart, _, _ = bundle
     load(lab, state["workers"], bundle)
-    local(
-        "helm",
-        "upgrade",
-        "--install",
-        "nektar",
-        chart,
-        "--kubeconfig",
-        lab.path / "kubeconfig",
-        "-n",
-        NAMESPACE,
-        "-f",
-        "-",
-        "--wait",
-        "--timeout",
-        "3m",
-        stdin=json.dumps(values(version, lab.aws.region_name)),
-        capture=False,
+    install_chart(
+        lab, "nektar", chart, NAMESPACE, values(version, lab.aws.region_name), timeout="3m"
     )
     state["version"] = version
-    (lab.path / "state.json").write_text(json.dumps(state))
+    state.pop("controllerStopped", None)
+    lab.save(state)
     lab.record("deployed", version=version)
