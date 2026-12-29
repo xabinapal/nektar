@@ -43,6 +43,7 @@ var (
 	errThrottled   = errors.New("EC2 throttled the request. Retrying with backoff")
 	errDisruption  = errors.New("replacement requires disruption")
 	errUnavailable = errors.New("gateway node unavailable, retaining its peer and subnet")
+	errTransport   = errors.New("incompatible gateway underlay")
 	errPlacement   = errors.New("cannot match the requested gateway nodes")
 )
 
@@ -200,8 +201,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		condition.Reason, condition.Message = "InvalidServiceSelector", services.ErrSelector.Error()
 	case errors.Is(err, errUnavailable):
 		condition.Reason, condition.Message = "NodeUnavailable", err.Error()
-	case errors.Is(err, errPlacement):
-		condition.Reason, condition.Message = "PlacementBlocked", errPlacement.Error()
+	case errors.Is(err, errPlacement), errors.Is(err, errTransport):
+		condition.Reason, condition.Message = "PlacementBlocked", err.Error()
 	case errors.Is(err, errThrottled):
 		condition.Reason, condition.Message = "AWSRateLimited", errThrottled.Error()
 		delay = r.backoff.Get(key)

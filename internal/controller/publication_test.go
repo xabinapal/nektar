@@ -218,6 +218,17 @@ func TestRevokeBeforeDiscovery(t *testing.T) {
 	withdraw("saved drift during backoff")
 	g.Status.Attachments[0].Association = "return"
 	restore()
+	duplicate := l.DeepCopy()
+	duplicate.Name, duplicate.UID, duplicate.ResourceVersion = "two", "two", ""
+	duplicate.Status = api.AddressLeaseStatus{Creating: true}
+	if err := c.Create(ctx, duplicate); err != nil {
+		t.Fatal(err)
+	}
+	withdraw("conflicting claims")
+	if err := c.Delete(ctx, duplicate); err != nil {
+		t.Fatal(err)
+	}
+	restore()
 	g.Spec.Services = nil
 	withdraw("no intent")
 	g.Spec.Services, unread = intent, false

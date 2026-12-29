@@ -61,7 +61,7 @@ func testAgentSelector(t *testing.T, c client.Client) {
 	for _, name := range []string{"east", "west"} {
 		tunnel := &api.NektarTunnel{ObjectMeta: metav1.ObjectMeta{Name: "tunnel-" + name}, Spec: api.TunnelSpec{
 			GatewayRef: api.GatewayReference{Name: "lab", UID: "gateway"}, AssignmentGeneration: 1,
-			NodeRef: api.NodeReference{Name: name, UID: types.UID(name)}, ReturnCIDRs: api.ReturnCIDRs{"10.20.0.0/16"},
+			NodeRef: api.NodeReference{Name: name, UID: types.UID(name)}, ReturnCIDRs: api.IPv4Networks{"10.20.0.0/16"},
 			AWS: api.TunnelAWS{ConnectAttachmentID: "tgw-attach-00000000000000001", ConnectPeerID: "tgw-connect-peer-00000000000000001",
 				ApplianceOuterAddress: "10.10.0.2", TransitGatewayOuterAddress: "10.30.0.1"},
 			GRE: api.TunnelGRE{InsideCIDR: "169.254.0.8/29", LocalAddress: "169.254.0.9", RemoteAddresses: []string{"169.254.0.10", "169.254.0.11"}},
@@ -85,11 +85,12 @@ func testLeaseRace(t *testing.T, c client.Client) {
 	results := make(chan error, 2)
 	for _, node := range []string{"one", "two"} {
 		spec := api.AddressLeaseSpec{
+			VPCID: "vpc-0123456789abcdef0", ReturnCIDRs: api.IPv4Networks{"10.20.0.0/16"}, TransitGatewayCIDRs: api.IPv4Networks{"10.30.0.0/24"},
 			Scope: "account/region/tgw", GatewayRef: api.GatewayReference{Name: "lab", UID: "gateway"},
 			NodeRef: api.NodeReference{Name: node, UID: "uid-" + types.UID(node)}, AssignmentGeneration: 1,
 			ApplianceOuterAddress: "10.0.0.1", ConnectAttachmentID: "tgw-attach-00000000000000001", LocalASN: 65010,
 		}
-		lease, err := allocator.Next("cluster", "169.254.0.0/28", spec, nil, nil)
+		lease, err := allocator.Next("cluster", "169.254.0.0/28", []api.AddressLeaseSpec{spec}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -106,10 +107,17 @@ func testLeaseRace(t *testing.T, c client.Client) {
 	if err := c.List(ctx, &saved); err != nil || len(saved.Items) != 1 {
 		t.Fatalf("lease count %d: %v", len(saved.Items), err)
 	}
-	lease := &saved.Items[0]
-	lease.Spec.InsideCIDR = "169.254.100.8/29"
-	if err := c.Update(ctx, lease); !apierrors.IsInvalid(err) {
-		t.Fatalf("reservation changed: %v", err)
+	for name, change := range map[string]func(*api.AddressLeaseSpec){
+		"inside":   func(s *api.AddressLeaseSpec) { s.InsideCIDR = "169.254.100.8/29" },
+		"return":   func(s *api.AddressLeaseSpec) { s.ReturnCIDRs[0] = "10.40.0.0/16" },
+		"underlay": func(s *api.AddressLeaseSpec) { s.TransitGatewayCIDRs[0] = "10.50.0.0/24" },
+		"VPC":      func(s *api.AddressLeaseSpec) { s.VPCID = "vpc-98765432" },
+	} {
+		lease := saved.Items[0].DeepCopy()
+		change(&lease.Spec)
+		if err := c.Update(ctx, lease); !apierrors.IsInvalid(err) {
+			t.Fatalf("reservation %s changed: %v", name, err)
+		}
 	}
 }
 
@@ -117,7 +125,7 @@ func testGateway(t *testing.T, c client.Client) {
 	gateway := &api.NektarGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: "test"},
 		Spec: api.GatewaySpec{
-			ReturnCIDRs: api.ReturnCIDRs{"203.0.113.0/24"},
+			ReturnCIDRs: api.IPv4Networks{"203.0.113.0/24"},
 			AWS:         api.GatewayAWS{TransitGatewayConnect: api.TransitGatewayConnect{TransitGatewayID: "tgw-0123456789abcdef0", TransportAttachmentID: "tgw-attach-0123456789abcdef0"}},
 			Placement:   api.Placement{NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{"gateway": "yes"}}},
 			BGP:         api.GatewayBGP{LocalASN: 65010},
@@ -126,10 +134,10 @@ func testGateway(t *testing.T, c client.Client) {
 	}
 	ctx := t.Context()
 	for name, change := range map[string]func(*api.GatewaySpec){
-		"default route":        func(s *api.GatewaySpec) { s.ReturnCIDRs = api.ReturnCIDRs{"0.0.0.0/0"} },
-		"unaligned network":    func(s *api.GatewaySpec) { s.ReturnCIDRs = api.ReturnCIDRs{"10.1.1.1/24"} },
-		"overlapping networks": func(s *api.GatewaySpec) { s.ReturnCIDRs = api.ReturnCIDRs{"203.0.113.0/25", "203.0.113.0/24"} },
-		"duplicate network":    func(s *api.GatewaySpec) { s.ReturnCIDRs = api.ReturnCIDRs{"203.0.113.0/24", "203.0.113.0/24"} },
+		"default route":        func(s *api.GatewaySpec) { s.ReturnCIDRs = api.IPv4Networks{"0.0.0.0/0"} },
+		"unaligned network":    func(s *api.GatewaySpec) { s.ReturnCIDRs = api.IPv4Networks{"10.1.1.1/24"} },
+		"overlapping networks": func(s *api.GatewaySpec) { s.ReturnCIDRs = api.IPv4Networks{"203.0.113.0/25", "203.0.113.0/24"} },
+		"duplicate network":    func(s *api.GatewaySpec) { s.ReturnCIDRs = api.IPv4Networks{"203.0.113.0/24", "203.0.113.0/24"} },
 		"outside link-local":   func(s *api.GatewaySpec) { s.AWS.TransitGatewayConnect.InsidePool = "10.0.0.0/16" },
 		"missing propagation": func(s *api.GatewaySpec) {
 			s.AWS.TransitGatewayConnect.RouteTables = &api.RouteTables{Association: "tgw-rtb-00000000000000001"}

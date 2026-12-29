@@ -34,14 +34,8 @@ type GatewaySpec struct {
 	// ReturnCIDRs lists external client networks routed over each assigned tunnel.
 	// +kubebuilder:validation:XValidation:rule="self.all(a, self.filter(b, cidr(a).containsCIDR(cidr(b))).size() == 1)",message="return networks must be disjoint"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="return networks are immutable"
-	ReturnCIDRs ReturnCIDRs `json:"returnCIDRs"`
+	ReturnCIDRs IPv4Networks `json:"returnCIDRs"`
 }
-
-// +kubebuilder:validation:MinItems=1
-// +kubebuilder:validation:MaxItems=16
-// +kubebuilder:validation:items:MaxLength=18
-// +kubebuilder:validation:XValidation:rule="self.all(c, isCIDR(c) && cidr(c).ip().family() == 4 && cidr(c).prefixLength() > 0 && cidr(c) == cidr(c).masked())",message="only explicit aligned IPv4 networks are allowed"
-type ReturnCIDRs []string
 
 type GatewayAWS struct {
 	TransitGatewayConnect TransitGatewayConnect `json:"transitGatewayConnect"`

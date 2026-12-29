@@ -73,6 +73,7 @@ func testMembership(t *testing.T, c client.Client) {
 	must(c.Create(ctx, cn))
 	lease := func(name, inside string) *api.NektarAddressLease {
 		l := &api.NektarAddressLease{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.AddressLeaseSpec{
+			VPCID: "vpc-0123456789abcdef0", ReturnCIDRs: api.IPv4Networks{"10.20.0.0/16"}, TransitGatewayCIDRs: api.IPv4Networks{"10.30.0.0/24"},
 			GatewayRef: api.GatewayReference{UID: n.UID, Name: name}, NodeRef: api.NodeReference{UID: n.UID, Name: n.Name},
 			Scope: "account/region/" + name, AssignmentGeneration: 1, LocalASN: 65010, ApplianceOuterAddress: "10.0.0.1",
 			InsideCIDR: inside, ConnectAttachmentID: "tgw-attach-00000000000000001",
@@ -104,16 +105,44 @@ func testMembership(t *testing.T, c client.Client) {
 	other := resource("CiliumBGPClusterConfig", "other")
 	other.Object["spec"] = map[string]any{"nodeSelector": map[string]any{"matchLabels": map[string]any{"zone": "cilium-only"}}}
 	must(c.Create(ctx, other))
+	if err := speaker.CanAdd(ctx, n, &cilium.Selectors{}); !errors.Is(err, cilium.ErrConflict) {
+		t.Fatalf("preflight missed competing selector: %v", err)
+	}
 	if err := add(a); !errors.Is(err, cilium.ErrConflict) {
 		t.Fatalf("missed CiliumNode selector: %v", err)
 	}
 	must(c.Delete(ctx, other))
+	stale := resource("CiliumBGPNodeConfig", n.Name)
+	stale.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "cilium.io/v2", Kind: "CiliumBGPClusterConfig", Name: "nektar-node-" + string(n.UID), UID: "previous", Controller: new(true)}})
+	must(c.Create(ctx, stale))
+	if err := speaker.CanAdd(ctx, n, &cilium.Selectors{}); !errors.Is(err, cilium.ErrConflict) {
+		t.Fatalf("missed orphaned node configuration: %v", err)
+	}
 	remove := func(l *api.NektarAddressLease) {
 		t.Helper()
 		if err := speaker.Remove(ctx, l, false); !errors.Is(err, cilium.ErrPending) {
 			t.Fatalf("expected peer config deletion: %v", err)
 		}
 		must(speaker.Remove(ctx, l, false))
+	}
+	if err := add(a); !errors.Is(err, cilium.ErrConflict) {
+		t.Fatalf("used a stale projection: %v", err)
+	}
+	if err := speaker.CanAdd(ctx, n, &cilium.Selectors{}); !errors.Is(err, cilium.ErrConflict) {
+		t.Fatalf("accepted previous owner UID: %v", err)
+	}
+	must(c.Delete(ctx, stale))
+	must(add(a))
+	must(speaker.CanAdd(ctx, n, &cilium.Selectors{}))
+	wrong := aggregate()
+	instances, _, err := unstructured.NestedSlice(wrong.Object, "spec", "bgpInstances")
+	must(err)
+	peers := instances[0].(map[string]any)["peers"].([]any)
+	peers[0].(map[string]any)["peerAddress"] = "169.254.100.10" // b's address
+	must(unstructured.SetNestedSlice(wrong.Object, instances, "spec", "bgpInstances"))
+	must(c.Update(ctx, wrong))
+	if err := speaker.CanAdd(ctx, n, &cilium.Selectors{}); !errors.Is(err, cilium.ErrConflict) {
+		t.Fatalf("missed neighbor outside its lease: %v", err)
 	}
 	must(add(a))
 	original := aggregate()
@@ -151,6 +180,7 @@ func testMembership(t *testing.T, c client.Client) {
 	}
 	generated.Object["status"] = status
 	must(c.Create(ctx, generated))
+	must(speaker.CanAdd(ctx, n, &cilium.Selectors{}))
 	must(add(b))
 	if len(observed.Established) != 0 {
 		t.Fatal("used stale status before the new member appeared")

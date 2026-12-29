@@ -29,9 +29,14 @@ type NektarAddressLeaseList struct {
 type AddressLeaseSpec struct {
 	// Scope identifies the AWS account, region and transit gateway.
 	// +kubebuilder:validation:MinLength=1
-	Scope      string           `json:"scope"`
-	GatewayRef GatewayReference `json:"gatewayRef"`
-	NodeRef    NodeReference    `json:"nodeRef"`
+	Scope string `json:"scope"`
+	// +kubebuilder:validation:Pattern="^vpc-([0-9a-f]{8}|[0-9a-f]{17})$"
+	VPCID string `json:"vpcID"`
+	// Reserve the client and underlay networks before any peer is created.
+	ReturnCIDRs         IPv4Networks     `json:"returnCIDRs"`
+	TransitGatewayCIDRs IPv4Networks     `json:"transitGatewayCIDRs"`
+	GatewayRef          GatewayReference `json:"gatewayRef"`
+	NodeRef             NodeReference    `json:"nodeRef"`
 	// +kubebuilder:validation:Minimum=1
 	AssignmentGeneration int64  `json:"assignmentGeneration"`
 	ConnectAttachmentID  string `json:"connectAttachmentID"`

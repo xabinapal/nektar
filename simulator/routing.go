@@ -6,22 +6,15 @@ import (
 	"slices"
 )
 
-var tables = []string{
-	"tgw-rtb-00000000000000001", // AWS default
-	"tgw-rtb-00000000000000002", // return traffic
-	"tgw-rtb-00000000000000003", // production
-	"tgw-rtb-00000000000000004", // shared
-}
-
-func (s *serverState) routing(action string, q url.Values) (string, string) {
+func (s *serverState) routing(g *gateway, action string, q url.Values) (string, string) {
 	if action == "DescribeTransitGatewayRouteTables" {
 		if q.Get("Filter.1.Name") != "transit-gateway-id" {
 			return "", "InvalidParameterValue"
 		}
 		var items string
-		if q.Get("Filter.1.Value.1") == gatewayID {
-			for _, id := range tables {
-				items += fmt.Sprintf("<item><transitGatewayRouteTableId>%s</transitGatewayRouteTableId><transitGatewayId>%s</transitGatewayId><state>available</state></item>", id, gatewayID)
+		if g != nil && q.Get("Filter.1.Value.1") == g.ID {
+			for _, id := range g.Tables {
+				items += fmt.Sprintf("<item><transitGatewayRouteTableId>%s</transitGatewayRouteTableId><transitGatewayId>%s</transitGatewayId><state>available</state></item>", id, g.ID)
 			}
 		}
 		return "<transitGatewayRouteTables>" + items + "</transitGatewayRouteTables>", ""
@@ -31,7 +24,7 @@ func (s *serverState) routing(action string, q url.Values) (string, string) {
 		id = q.Get("TransitGatewayAttachmentIds.1")
 	}
 	i := slices.IndexFunc(s.Attachments, func(a attachment) bool { return a.ID == id && a.State == "available" })
-	if i < 0 {
+	if i < 0 || g == nil {
 		return "", "InvalidTransitGatewayAttachmentID.NotFound"
 	}
 	a := &s.Attachments[i]
@@ -41,7 +34,7 @@ func (s *serverState) routing(action string, q url.Values) (string, string) {
 		if a.Association != "" {
 			assoc = "<association>" + element("transitGatewayRouteTableId", a.Association) + "<state>associated</state></association>"
 		}
-		return fmt.Sprintf("<transitGatewayAttachments><item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><transitGatewayId>%s</transitGatewayId><resourceType>connect</resourceType><state>available</state>%s</item></transitGatewayAttachments>", id, gatewayID, assoc), ""
+		return fmt.Sprintf("<transitGatewayAttachments><item><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><transitGatewayId>%s</transitGatewayId><resourceType>connect</resourceType><state>available</state>%s</item></transitGatewayAttachments>", id, g.ID, assoc), ""
 	case "GetTransitGatewayAttachmentPropagations":
 		var items string
 		for _, t := range a.Propagation {
@@ -53,7 +46,7 @@ func (s *serverState) routing(action string, q url.Values) (string, string) {
 		return "<transitGatewayAttachmentPropagations>" + items + "</transitGatewayAttachmentPropagations>", ""
 	}
 	table := q.Get("TransitGatewayRouteTableId")
-	if !slices.Contains(tables, table) {
+	if !slices.Contains(g.Tables, table) {
 		return "", "InvalidRouteTableID.NotFound"
 	}
 	switch action {

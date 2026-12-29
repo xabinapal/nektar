@@ -4,7 +4,7 @@
 attempt_limit=150
 
 fault() {
-    docker exec nektar-control-plane curl -fsS "http://$endpoint:8080/fault" -d "Action=${1:-}&Code=${2:-}"
+    docker exec nektar-control-plane curl -fsS "http://$endpoint:8080/fault" -d "Gateway=$tgw&Action=${1:-}&Code=${2:-}"
     kubectl label service echo "retry=${2:-clear}" --overwrite
 }
 
@@ -29,12 +29,12 @@ healthy() {
 # continuous samples alone would meet the disruption budget.
 check_traffic() {
     isolated 101 && isolated 102 || exit 1
-    docker exec -i nektar-client python3 - "$vip" check <tests/e2e/traffic.py
+    docker exec -i "$client" python3 - "$vip" check <tests/e2e/traffic.py
 }
 
 begin_traffic() {
     client rm -f /tmp/stop
-    docker exec -i nektar-client python3 - "$vip" "$1" <tests/e2e/traffic.py &
+    docker exec -i "$client" python3 - "$vip" "$1" <tests/e2e/traffic.py &
     probe=$!
 }
 
@@ -167,11 +167,22 @@ rejections() {
     placement 4 "$protected"
     wait_for healthy 4
 
+    before=$(assignments)
     fault CreateTransitGatewayConnectPeer TransitGatewayConnectPeerLimitExceeded
     placement 5 "$protected"
     reason CapacityBlocked
     inventory | jq -e '(.Peers|length)==4 and (.Attachments|length)==2' >/dev/null
+    # Existing peers can admit a new Service while the fifth peer is blocked.
+    kubectl patch nektargateway lab --type=merge -p '{"spec":{"services":{"addresses":["ClusterIP","LoadBalancerIP"]}}}'
+    cluster=$(kubectl get service echo-cluster -o jsonpath='{.spec.clusterIP}')
+    (paths=8; wait_for prefixes "$vip" "$cluster")
+    kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":4},"services":{"addresses":["LoadBalancerIP"]}}}'
+    wait_for settled
+    [ "$(assignments)" = "$before" ]
+    (paths=8; wait_for prefixes "$vip")
+    echo "Verified Service admission and rollback under peer quota"
     fault
+    placement 5 "$protected"
     wait_for healthy 5
     fault DeleteTransitGatewayConnectPeer UnauthorizedOperation
     kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":4}}}'
@@ -290,6 +301,14 @@ agent_loss() {
     echo "Verified Agent-only loss, degraded publication, replacement and recovery"
 }
 
+start_worker() {
+    docker start "$stopped"
+    # Docker drops the route to the simulated Transit Gateway on restart.
+    via=$(docker inspect -f '{{.NetworkSettings.Networks.nektar.IPAddress}}' "$edge")
+    docker exec "$stopped" ip route add "$(echo "$fixture" | jq -r '.Gateways[0].CIDR')" via "$via"
+    stopped=
+}
+
 # Delete a stopped worker's Node object. Only explicit approval for that
 # exact reservation permits cleanup without the lost Agent's confirmation.
 replace() {
@@ -309,8 +328,7 @@ replace() {
     reason NodeUnavailable
     wait_for healthy 4
     inventory | jq -e --arg peer "$peer" '(.Peers|length)==5 and any(.Peers[]; .ID==$peer)' >/dev/null
-    docker start "$node"
-    stopped=
+    start_worker
     kubectl wait --for=create "node/$node" --timeout=90s
     kubectl wait --for=condition=Ready "node/$node" --timeout=150s
     [ "$(kubectl get node "$node" -o jsonpath='{.metadata.uid}')" != "$old" ]
@@ -328,12 +346,12 @@ exercise() {
     stopped=
     trap '
         if [ -n "$tainted" ]; then kubectl taint node "$tainted" nektar.dvzr.io/agent-test:NoSchedule-; fi
-        if [ -n "$stopped" ]; then docker start "$stopped"; fi
+        if [ -n "$stopped" ]; then start_worker; fi
         if [ -n "$paused" ]; then docker unpause $paused; fi
         client touch /tmp/stop
         cleanup
     ' EXIT
-    docker exec -i nektar-client python3 - "$vip" bench <tests/e2e/traffic.py
+    docker exec -i "$client" python3 - "$vip" bench <tests/e2e/traffic.py
     begin_traffic steady
     rollouts
     rejections
@@ -343,7 +361,8 @@ exercise() {
     end_traffic
 }
 
-start_simulator "$(echo "$fixture" | jq -c '.LoseResponses=false')"
+start_simulator "$(echo "$fixture" | jq -c '.Gateways[0].LoseResponses=false')"
+tgw=$(echo "$fixture" | jq -r '.Gateways[0].ID')
 endpoint=$(system get pod connect -o jsonpath='{.status.podIP}')
 # Keep the client backend, fixture, API and a resolver outside the failed set.
 protected=$(kubectl get pods -A -o json | jq -c '
@@ -357,7 +376,7 @@ kubectl wait --for=condition=HostsObserved nektargateway/lab --timeout=150s
 start_bgp
 wait_for coverage 4 8
 check_mtu 4
-isolation 4 exercise
+isolation 4 exercise echo "$vip"
 kubectl delete nektargateway lab --timeout=120s
 stop_bgp
 clean_hosts

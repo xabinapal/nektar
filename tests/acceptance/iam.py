@@ -100,6 +100,7 @@ def put_controller_policy(lab, uid, net):
                 "DescribeTransitGatewayConnects",
                 "DescribeTransitGatewayConnectPeers",
                 "DescribeNetworkInterfaces",
+                "DescribeSubnets",
                 "GetTransitGatewayAttachmentPropagations",
             ],
             **{"aws:RequestedRegion": lab.aws.region_name},

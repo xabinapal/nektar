@@ -15,10 +15,10 @@ import (
 func TestMemberLimit(t *testing.T) {
 	l := &api.NektarAddressLease{}
 	l.UID = "next"
-	m := &membership{config: resource(clusterConfig, nodeName(l))}
+	m := &membership{config: resource(clusterConfig, nodeName(l.Spec.NodeRef.UID))}
 	m.config.SetResourceVersion("5")
 	m.config.Object["spec"] = object{"nodeSelector": nodeSelector("edge")}
-	for i := range maxInstances {
+	for i := range MaxInstances {
 		m.instances = append(m.instances, object{"name": fmt.Sprint(i)})
 	}
 	if err := (Client{}).change(t.Context(), m, l, "edge", object{"name": bgpName(l)}); !errors.Is(err, ErrConflict) {

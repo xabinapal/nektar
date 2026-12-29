@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -38,6 +39,7 @@ type neighbor struct {
 }
 
 type peer struct {
+	Gateway    string     `xml:"-"`
 	ID         string     `xml:"transitGatewayConnectPeerId"`
 	Attachment string     `xml:"transitGatewayAttachmentId"`
 	State      string     `xml:"state"`
@@ -55,8 +57,8 @@ type serverState struct {
 	Attachments                    []attachment
 	Peers                          []peer
 	AttachmentCreates, PeerCreates int
+	foreign                        int
 	Requests                       map[string]int
-	failAction, failCode           string
 }
 
 // The router fixture reads inventory independently of Kubernetes. EC2
@@ -80,10 +82,26 @@ func (s *serverState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	action := r.PostForm.Get("Action")
 	// Hold a single API failure across retries without restarting the fixture.
 	if r.URL.Path == "/fault" {
+		g := s.gateway(r.PostForm.Get("Gateway"))
+		if g == nil {
+			queryError(w, "InvalidTransitGatewayID.NotFound")
+			return
+		}
+		// Faults must resolve to one TGW. Subnets and ENIs belong to the shared VPC.
+		switch action {
+		case "DescribeTransitGateways", "CreateTransitGatewayConnect", "CreateTransitGatewayConnectPeer", "DeleteTransitGatewayConnectPeer", "":
+		default:
+			queryError(w, "InvalidParameterValue")
+			return
+		}
 		code := r.PostForm.Get("Code")
+		if action == "" && code != "" {
+			queryError(w, "InvalidParameterValue")
+			return
+		}
 		switch code {
 		case "", "UnauthorizedOperation", "RequestLimitExceeded", "TransitGatewayConnectPeerLimitExceeded", "TransitGatewayAttachmentLimitExceeded":
-			s.failAction, s.failCode = action, code
+			g.failAction, g.failCode = action, code
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			queryError(w, "InvalidParameterValue")
@@ -98,18 +116,27 @@ func (s *serverState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.Requests = make(map[string]int)
 	}
 	s.Requests[action]++
-	if action == s.failAction && s.failCode != "" {
-		queryError(w, s.failCode)
+	q := r.PostForm
+	g := s.gateway(cmp.Or(q.Get("TransitGatewayIds.1"), q.Get("TransportTransitGatewayAttachmentId"),
+		q.Get("TransitGatewayAttachmentId"), q.Get("TransitGatewayAttachmentIds.1"), q.Get("TransitGatewayConnectPeerId"),
+		q.Get("TransitGatewayConnectPeerIds.1"), q.Get("Filter.1.Value.1")))
+	if g != nil && action == g.failAction && g.failCode != "" {
+		queryError(w, g.failCode)
 		return
 	}
-	body, code := s.query(action, r.PostForm)
+	body, code := s.query(g, action, q)
 	if code != "" {
 		queryError(w, code)
 		return
 	}
-	// Lose the first successful response of each kind, after committing.
-	if s.LoseResponses && ((action == "CreateTransitGatewayConnect" && s.AttachmentCreates == 1) ||
-		(action == "CreateTransitGatewayConnectPeer" && s.PeerCreates == 1)) {
+	// Lose the first successful response of each kind on this gateway.
+	if g != nil && g.LoseResponses && ((action == "CreateTransitGatewayConnect" && !g.lostAttachment) ||
+		(action == "CreateTransitGatewayConnectPeer" && !g.lostPeer)) {
+		if action == "CreateTransitGatewayConnect" {
+			g.lostAttachment = true
+		} else {
+			g.lostPeer = true
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -141,7 +168,7 @@ func tags(q url.Values) []tag {
 	}
 }
 
-func (s *serverState) query(action string, q url.Values) (string, string) {
+func (s *serverState) query(g *gateway, action string, q url.Values) (string, string) {
 	id := q.Get("TransitGatewayAttachmentId")
 	filter := q.Get("Filter.1.Value.1")
 	name := q.Get("Filter.1.Name")
@@ -150,16 +177,39 @@ func (s *serverState) query(action string, q url.Values) (string, string) {
 	}
 	switch action {
 	case "DescribeTransitGateways":
-		if q.Get("TransitGatewayIds.1") != gatewayID {
+		if g == nil || q.Get("TransitGatewayIds.1") != g.ID {
 			return "", "InvalidTransitGatewayID.NotFound"
 		}
-		cidr := netip.PrefixFrom(s.Router, 24).Masked()
-		return fmt.Sprintf(`<transitGatewaySet><item><transitGatewayId>%s</transitGatewayId><ownerId>%s</ownerId><state>available</state><options><amazonSideAsn>64512</amazonSideAsn><transitGatewayCidrBlocks><item>%s</item></transitGatewayCidrBlocks></options></item></transitGatewaySet>`, gatewayID, owner, cidr), ""
+
+		return fmt.Sprintf(`<transitGatewaySet><item><transitGatewayId>%s</transitGatewayId><ownerId>%s</ownerId><state>available</state><options><amazonSideAsn>%d</amazonSideAsn><transitGatewayCidrBlocks><item>%s</item></transitGatewayCidrBlocks></options></item></transitGatewaySet>`, g.ID, owner, g.ASN, g.CIDR), ""
 	case "DescribeTransitGatewayVpcAttachments":
-		if q.Get("TransitGatewayAttachmentIds.1") != transportID {
+		if g == nil || q.Get("TransitGatewayAttachmentIds.1") != g.Transport {
 			return "", "InvalidTransitGatewayAttachmentID.NotFound"
 		}
-		return fmt.Sprintf(`<transitGatewayVpcAttachments><item><transitGatewayId>%s</transitGatewayId><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><vpcId>%s</vpcId><vpcOwnerId>%s</vpcOwnerId><state>available</state></item></transitGatewayVpcAttachments>`, gatewayID, transportID, vpcID, owner), ""
+		var subnets string
+		for _, subnet := range g.Subnets {
+			subnets += element("item", subnet)
+		}
+		return fmt.Sprintf(`<transitGatewayVpcAttachments><item><transitGatewayId>%s</transitGatewayId><transitGatewayAttachmentId>%s</transitGatewayAttachmentId><vpcId>%s</vpcId><vpcOwnerId>%s</vpcOwnerId><state>available</state><subnetIds>%s</subnetIds></item></transitGatewayVpcAttachments>`, g.ID, g.Transport, vpcID, owner, subnets), ""
+	case "DescribeSubnets":
+		var items strings.Builder
+		for i := 1; ; i++ {
+			id := q.Get("SubnetId." + strconv.Itoa(i))
+			if id == "" {
+				break
+			}
+			zone := -1
+			for _, gateway := range s.Gateways {
+				if zone = slices.Index(gateway.Subnets, id); zone >= 0 {
+					break
+				}
+			}
+			if zone < 0 {
+				return "", "InvalidSubnetID.NotFound"
+			}
+			fmt.Fprintf(&items, `<item><subnetId>%s</subnetId><ownerId>%s</ownerId><vpcId>%s</vpcId><availabilityZone>zone-%d</availabilityZone><state>available</state></item>`, id, owner, vpcID, zone)
+		}
+		return "<subnetSet>" + items.String() + "</subnetSet>", ""
 	case "DescribeNetworkInterfaces":
 		vpc, addresses := "Filter.1.", "Filter.2."
 		if name == "private-ip-address" {
@@ -174,17 +224,17 @@ func (s *serverState) query(action string, q url.Values) (string, string) {
 			if ip == "" {
 				break
 			}
-			if slices.Contains(s.Nodes, ip) {
-				fmt.Fprintf(&items, `<item><vpcId>%s</vpcId><ownerId>%s</ownerId><status>in-use</status>%s</item>`, vpcID, owner, element("privateIpAddress", ip))
+			if zone := slices.Index(s.Nodes, ip); zone >= 0 {
+				fmt.Fprintf(&items, `<item><vpcId>%s</vpcId><ownerId>%s</ownerId><status>in-use</status><availabilityZone>zone-%d</availabilityZone><attachment><status>attached</status><deviceIndex>0</deviceIndex><instanceId>i-%017x</instanceId></attachment>%s</item>`, vpcID, owner, zone%3, zone+1, element("privateIpAddress", ip))
 			}
 		}
 		return "<networkInterfaceSet>" + items.String() + "</networkInterfaceSet>", ""
 	case "CreateTransitGatewayConnect":
-		if q.Get("TagSpecification.1.ResourceType") != "transit-gateway-attachment" || q.Get("TransportTransitGatewayAttachmentId") != transportID || q.Get("Options.Protocol") != "gre" {
+		if q.Get("TagSpecification.1.ResourceType") != "transit-gateway-attachment" || g == nil || q.Get("TransportTransitGatewayAttachmentId") != g.Transport || q.Get("Options.Protocol") != "gre" {
 			return "", "InvalidParameterValue"
 		}
 		s.AttachmentCreates++
-		a := attachment{ID: fmt.Sprintf("tgw-attach-%017x", s.AttachmentCreates), Gateway: gatewayID, Transport: transportID, Protocol: "gre", State: "pending", Tags: tags(q), Association: tables[0], Propagation: []string{tables[0]}}
+		a := attachment{ID: fmt.Sprintf("tgw-attach-%017x", s.AttachmentCreates), Gateway: g.ID, Transport: g.Transport, Protocol: "gre", State: "pending", Tags: tags(q), Association: g.Tables[0], Propagation: []string{g.Tables[0]}}
 		s.Attachments = append(s.Attachments, a)
 		return element("transitGatewayConnect", a), ""
 	case "DescribeTransitGatewayConnects":
@@ -197,7 +247,7 @@ func (s *serverState) query(action string, q url.Values) (string, string) {
 			if lookup != "" && lookup != a.ID {
 				continue
 			}
-			if filter != "" && filter != gatewayID {
+			if filter != "" && filter != a.Gateway {
 				continue
 			}
 			items += element("item", a)
@@ -209,10 +259,10 @@ func (s *serverState) query(action string, q url.Values) (string, string) {
 		s.Attachments = slices.DeleteFunc(s.Attachments, func(a attachment) bool { return a.State == "gone" })
 		return "<transitGatewayConnectSet>" + items + "</transitGatewayConnectSet>", ""
 	case "CreateTransitGatewayConnectPeer":
-		if q.Get("TagSpecification.1.ResourceType") != "transit-gateway-connect-peer" || !slices.ContainsFunc(s.Attachments, func(a attachment) bool { return a.ID == id && a.State == "available" }) {
+		if g == nil || q.Get("TagSpecification.1.ResourceType") != "transit-gateway-connect-peer" || !slices.ContainsFunc(s.Attachments, func(a attachment) bool { return a.ID == id && a.State == "available" }) {
 			return "", "InvalidTransitGatewayAttachmentID.NotFound"
 		}
-		return s.createPeer(id, q)
+		return s.createPeer(g, id, q)
 	case "DescribeTransitGatewayConnectPeers":
 		if (name != "" || filter != "") && (name != "transit-gateway-attachment-id" || filter == "") {
 			return "", "InvalidParameterValue"
@@ -262,7 +312,7 @@ func (s *serverState) query(action string, q url.Values) (string, string) {
 		}
 		return "", "InvalidTransitGatewayAttachmentID.NotFound"
 	default:
-		return s.routing(action, q)
+		return s.routing(g, action, q)
 	}
 }
 
@@ -278,7 +328,7 @@ func advance(state string) string {
 	return state
 }
 
-func (s *serverState) createPeer(id string, q url.Values) (string, string) {
+func (s *serverState) createPeer(g *gateway, id string, q url.Values) (string, string) {
 	outer := q.Get("PeerAddress")
 	inside, err := netip.ParsePrefix(q.Get("InsideCidrBlocks.1"))
 	if err != nil || !inside.Addr().Is4() || !inside.Addr().IsLinkLocalUnicast() || inside.Bits() != 29 || inside != inside.Masked() || !slices.Contains(s.Nodes, outer) {
@@ -291,7 +341,7 @@ func (s *serverState) createPeer(id string, q url.Values) (string, string) {
 	}
 	count := 0
 	for _, p := range s.Peers {
-		if p.Inside == inside.String() || p.Outer == outer {
+		if p.Gateway == g.ID && (p.Inside == inside.String() || p.Outer == outer) {
 			return "", "InvalidParameterValue"
 		}
 		if p.Attachment == id {
@@ -302,17 +352,19 @@ func (s *serverState) createPeer(id string, q url.Values) (string, string) {
 		return "", "TransitGatewayConnectPeerLimitExceeded"
 	}
 	// An independent owner takes the first requested /29 after discovery.
-	if s.Collide && len(s.Peers) == 0 {
-		const other = "tgw-attach-fffffffffffffffff"
-		s.Attachments = append(s.Attachments, attachment{ID: other, Gateway: gatewayID, Transport: transportID, Protocol: "gre", State: "available", Association: tables[0], Propagation: []string{tables[0]}})
-		s.Peers = append(s.Peers, peer{ID: "tgw-connect-peer-fffffffffffffffff", Attachment: other, State: "available", Protocol: "gre", Inside: inside.String(), Outer: "192.0.2.1"})
+	if g.Collide {
+		g.Collide = false
+		s.foreign++
+		other := fmt.Sprintf("tgw-attach-f%016x", s.foreign)
+		s.Attachments = append(s.Attachments, attachment{ID: other, Gateway: g.ID, Transport: g.Transport, Protocol: "gre", State: "available", Association: g.Tables[0], Propagation: []string{g.Tables[0]}})
+		s.Peers = append(s.Peers, peer{Gateway: g.ID, ID: fmt.Sprintf("tgw-connect-peer-f%016x", s.foreign), Attachment: other, State: "available", Protocol: "gre", Inside: inside.String(), Outer: "192.0.2.1"})
 		return "", "InvalidParameterValue"
 	}
 	s.PeerCreates++
-	p := peer{ID: fmt.Sprintf("tgw-connect-peer-%017x", s.PeerCreates), Attachment: id, State: "pending", Tags: tags(q), Protocol: "gre", Outer: outer, Router: s.Router.String(), Inside: inside.String()}
+	p := peer{Gateway: g.ID, ID: fmt.Sprintf("tgw-connect-peer-%017x", s.PeerCreates), Attachment: id, State: "pending", Tags: tags(q), Protocol: "gre", Outer: outer, Router: g.Router.String(), Inside: inside.String()}
 	local := inside.Addr().Next()
 	for _, remote := range []netip.Addr{local.Next(), local.Next().Next()} {
-		p.Neighbors = append(p.Neighbors, neighbor{local.String(), remote.String(), asn, 64512})
+		p.Neighbors = append(p.Neighbors, neighbor{local.String(), remote.String(), asn, g.ASN})
 	}
 	s.Peers = append(s.Peers, p)
 	return element("transitGatewayConnectPeer", p), ""

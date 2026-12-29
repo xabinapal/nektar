@@ -30,8 +30,8 @@ type NektarTunnelList struct {
 type TunnelSpec struct {
 	// +kubebuilder:validation:Enum=Present;Absent
 	// +kubebuilder:default=Present
-	DesiredState string      `json:"desiredState,omitempty"`
-	ReturnCIDRs  ReturnCIDRs `json:"returnCIDRs"`
+	DesiredState string       `json:"desiredState,omitempty"`
+	ReturnCIDRs  IPv4Networks `json:"returnCIDRs"`
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="gateway reference is immutable"
 	GatewayRef GatewayReference `json:"gatewayRef"`
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="node reference is immutable"

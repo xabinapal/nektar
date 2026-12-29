@@ -102,10 +102,37 @@ spec:
                 - name
                 - uid
                 type: object
+              returnCIDRs:
+                description: Reserve the client and underlay networks before any peer
+                  is created.
+                items:
+                  maxLength: 18
+                  type: string
+                maxItems: 16
+                minItems: 1
+                type: array
+                x-kubernetes-validations:
+                - message: only explicit aligned IPv4 networks are allowed
+                  rule: self.all(c, isCIDR(c) && cidr(c).ip().family() == 4 && cidr(c).prefixLength()
+                    > 0 && cidr(c) == cidr(c).masked())
               scope:
                 description: Scope identifies the AWS account, region and transit
                   gateway.
                 minLength: 1
+                type: string
+              transitGatewayCIDRs:
+                items:
+                  maxLength: 18
+                  type: string
+                maxItems: 16
+                minItems: 1
+                type: array
+                x-kubernetes-validations:
+                - message: only explicit aligned IPv4 networks are allowed
+                  rule: self.all(c, isCIDR(c) && cidr(c).ip().family() == 4 && cidr(c).prefixLength()
+                    > 0 && cidr(c) == cidr(c).masked())
+              vpcID:
+                pattern: ^vpc-([0-9a-f]{8}|[0-9a-f]{17})$
                 type: string
             required:
             - applianceOuterAddress
@@ -115,7 +142,10 @@ spec:
             - insideCIDR
             - localASN
             - nodeRef
+            - returnCIDRs
             - scope
+            - transitGatewayCIDRs
+            - vpcID
             type: object
             x-kubernetes-validations:
             - message: reservation identity is immutable

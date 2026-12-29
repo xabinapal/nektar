@@ -71,9 +71,25 @@ worker() {
     docker exec "$worker_node" "$@"
 }
 
+# Emit the kernel identity only for the expected tunnel and return route.
+link_index() {
+    worker ip -j -4 route show proto 197 dev "$device" | jq -e --arg net "$1" '
+        length==1 and .[0].dst==$net and .[0].scope=="link"' >/dev/null &&
+    worker ip -j -4 addr show dev "$device" | jq -er --arg ip "$inside" --argjson mtu "$mtu" '
+        .[0] | select(.mtu==$mtu and [.addr_info[] | [.local,.prefixlen]]==[[$ip,29]]) | .ifindex'
+}
+
 expect_empty() {
     output=$("$@") || return 1
     [ -z "$output" ]
+}
+
+hold_tunnel() {
+    kubectl patch nektartunnel "$name" --type=json -p '[{"op":"add","path":"/metadata/finalizers/-","value":"test.nektar.dvzr.io/hold"}]'
+}
+
+release_tunnel() {
+    kubectl patch nektartunnel "$name" --type=json -p '[{"op":"test","path":"/metadata/finalizers/0","value":"test.nektar.dvzr.io/hold"},{"op":"remove","path":"/metadata/finalizers/0"}]'
 }
 
 removal_blocked() {
@@ -96,8 +112,12 @@ global_filters() {
     for node in $nodes; do docker exec "$node" cat /proc/sys/net/ipv4/conf/all/rp_filter; done
 }
 rp_filter=$(global_filters)
-fixture=$(kubectl get nodes -o json | jq -ce --arg router "$(docker inspect -f '{{.NetworkSettings.Networks.nektar.IPAddress}}' nektar-router)" '
-    {Router:$router,Nodes:[.items[].status.addresses[]|select(.type=="InternalIP").address],LoseResponses:true}')
+fixture=$(kubectl get nodes -o json | jq -c '
+    {Nodes:[.items[].status.addresses[]|select(.type=="InternalIP").address],Gateways:[{
+        ID:"tgw-0123456789abcdef0",Transport:"tgw-attach-0123456789abcdef0",
+        CIDR:"198.18.30.0/24",Router:"198.18.30.10",ASN:64512,
+        Subnets:["subnet-01","subnet-02","subnet-03"],
+        Tables:[range(1;5)|"tgw-rtb-0000000000000000\(.)"],LoseResponses:true}]}')
 start_simulator() {
     system run connect --image=nektar-tgw-simulator:dev --image-pull-policy=Never \
         --restart=Never --port=8080 --expose --env="NEKTAR_FIXTURE=$1"
@@ -120,13 +140,14 @@ fi
 
 # One foreign peer wins the first /29 between discovery and creation.
 # Exercise automatic allocation and observe the default routing unchanged.
-start_simulator "$(echo "$fixture" | jq -c '.Collide=true')"
+start_simulator "$(echo "$fixture" | jq -c '.Gateways[0].Collide=true')"
 echo "$gateway" | jq 'del(.spec.aws.transitGatewayConnect.insidePool, .spec.aws.transitGatewayConnect.routeTables)' | kubectl create -f -
 kubectl wait --for=condition=HostsObserved nektargateway/lab --timeout=120s
 kubectl get nektargateway lab -o json | jq -e '
     .status.attachments[0] | .association=="tgw-rtb-00000000000000001" and .propagation==[.association]' >/dev/null
 inventory | jq -e '
     .PeerCreates==2 and (.Peers|length)==3 and ([.Peers[].Inside]|unique|length)==3' >/dev/null
+foreign=$(inventory | jq -ce '[.Attachments[],.Peers[]|select(.Tags==null)] | select(length==2)')
 if [ "$(echo "$nodes" | wc -l)" -eq 10 ]; then
     # A second audience can use the same candidates but cannot reuse a node.
     echo "$gateway" | jq '.metadata.name="other" | del(.spec.aws.transitGatewayConnect.insidePool,.spec.services)' | kubectl create -f -
@@ -143,7 +164,7 @@ tunnel=$(kubectl get nektartunnels -o json | jq -ce '.items[0]')
 worker_node=$(echo "$tunnel" | jq -r .spec.nodeRef.name)
 name=$(echo "$tunnel" | jq -r .metadata.name)
 device=$(echo "$tunnel" | jq -r .status.interface)
-kubectl patch nektartunnel "$name" --type=json -p '[{"op":"add","path":"/metadata/finalizers/-","value":"test.nektar.dvzr.io/hold"}]'
+hold_tunnel
 if [ "$(worker cat "/proc/sys/net/ipv6/conf/$device/disable_ipv6")" = 0 ]; then
     worker ip -6 route add 2001:db8:face::/64 dev "$device" proto static
     kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="HostObserved")].reason}'=OwnershipConflict "nektartunnel/$name" --timeout=45s
@@ -167,12 +188,10 @@ released() {
 }
 wait_for released
 if worker ip link show "$device" 2>/dev/null; then exit 1; fi
-kubectl patch nektartunnel "$name" --type=json -p '[{"op":"test","path":"/metadata/finalizers/0","value":"test.nektar.dvzr.io/hold"},{"op":"remove","path":"/metadata/finalizers/0"}]'
+release_tunnel
 kubectl delete nektargateway lab --timeout=90s
 clean_hosts
-inventory | jq -e '
-    [.Attachments[].ID]==["tgw-attach-fffffffffffffffff"] and
-    [.Peers[].ID]==["tgw-connect-peer-fffffffffffffffff"]' >/dev/null
+inventory | jq -e --argjson before "$foreign" '.Attachments + .Peers == $before' >/dev/null
 expect_empty kubectl get nektaraddressleases -o name
 system delete pod/connect service/connect
 echo "Verified automatic allocation after a collision, default routing and foreign ownership"
@@ -269,9 +288,7 @@ device=$(echo "$tunnel" | jq -r .status.interface)
 inside=$(echo "$tunnel" | jq -r .spec.gre.localAddress)
 mtu=$(echo "$tunnel" | jq -r .status.mtu)
 repaired() {
-    worker ip -j addr show dev "$device" 2>/dev/null | jq -e --arg ip "$inside" --argjson mtu "$mtu" '
-        .[0].mtu == $mtu and any(.[0].addr_info[]; .local == $ip and .prefixlen == 29)
-    ' >/dev/null && worker ip route show proto 197 dev "$device" | grep -q '^203.0.113.0/24 '
+    link_index 203.0.113.0/24 >/dev/null
 }
 # Force a mismatched reverse lookup on this node only, without changing global filtering.
 if [ "$(worker cat /proc/sys/net/ipv4/conf/all/rp_filter)" -le 1 ]; then
@@ -322,7 +339,7 @@ healthy_only() {
             length==1 and .[0].gateway!=null and .[0].gateway!=$failed' >/dev/null
 }
 wait_for healthy_only
-docker exec nektar-client curl -fsS --max-time 2 "http://$vip:8080/hostname" | grep -Fxq echo
+docker exec "$client" curl -fsS --max-time 2 "http://$vip:8080/hostname" | grep -Fxq echo
 worker ip route del 192.0.2.0/24 dev "$device"
 kubectl wait --for=condition=HostObserved "nektartunnel/$name" --timeout=45s
 echo "Verified withdrawal of only the failed host while placement is blocked"
@@ -331,7 +348,7 @@ echo "Verified withdrawal of only the failed host while placement is blocked"
 # its original label, so Cilium cannot mask an obsolete Gateway selector.
 kubectl patch nektargateway lab --type=merge -p '{"spec":{"services":{"selector":{"matchLabels":{"expose":"other"}}}}}'
 kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=PlacementBlocked nektargateway/lab --timeout=45s
-wait_for withdrawn
+wait_for prefixes
 expect_empty kubectl get ciliumbgpadvertisement -o name
 [ "$(assignments)" = "$before" ]
 kubectl patch nektargateway lab --type=merge -p "$(echo "$gateway" | jq -c '{spec:{placement:{replicas:2},services:.spec.services}}')"
@@ -339,7 +356,7 @@ wait_for advertised 4
 if [ "$(echo "$nodes" | wc -l)" -gt 2 ]; then
     kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":3},"services":null}}'
     kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=CapacityBlocked nektargateway/lab --timeout=45s
-    wait_for withdrawn
+    wait_for prefixes
     expect_empty kubectl get ciliumbgpadvertisement -o name
     [ "$(assignments)" = "$before" ]
     kubectl patch nektargateway lab --type=merge -p "$(echo "$gateway" | jq -c '{spec:{placement:{replicas:2},services:.spec.services}}')"
@@ -347,25 +364,35 @@ if [ "$(echo "$nodes" | wc -l)" -gt 2 ]; then
 fi
 echo "Verified withdrawal during blocked placement and recovery"
 
+# Hold a live route independently of the managed advertisement.
+hold_route() {
+    peer=$(echo "$tunnel" | jq -r .spec.aws.connectPeerID)
+    lease=$(kubectl get nektaraddressleases -o json | jq -er --arg id "$peer" '.items[] | select(.status.connectPeerID == $id) | .metadata.name')
+    instance=nektar-$(kubectl get nektaraddresslease "$lease" -o jsonpath='{.metadata.uid}')
+    kubectl get ciliumbgpadvertisement "$instance" -o json | jq '
+        {apiVersion,kind,metadata:{name:"hold-route",labels:.metadata.labels},spec}' | kubectl create -f -
+}
+
+held_route() (
+    name=$(echo "$tunnel" | jq -r .metadata.name)
+    inside=$(echo "$tunnel" | jq -r .spec.gre.localAddress)
+    kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=WaitingForRoutes nektargateway/lab --timeout=60s
+    kubectl wait --for=delete "ciliumbgpadvertisement/$instance" --timeout=30s
+    routes=$(router birdc show route all)
+    echo "$routes" | awk -v ip="$inside" '$1=="bgp_next_hop:" && $2==ip {found=1} END {exit !found}'
+    aggregate=nektar-node-$(echo "$tunnel" | jq -r .spec.nodeRef.uid)
+    kubectl get ciliumbgpclusterconfig "$aggregate" -o json | jq -e --arg instance "$instance" '
+        any(.spec.bgpInstances[]; .name==$instance)' >/dev/null
+    [ "$(kubectl get nektartunnel "$name" -o jsonpath='{.spec.desiredState}')" = Present ]
+)
+
 # The Agent must not delete even its own link if that would destroy foreign
 # state. Hold the peer and its address lease until cleanup can be confirmed.
-peer=$(echo "$tunnel" | jq -r .spec.aws.connectPeerID)
-lease=$(kubectl get nektaraddressleases -o json | jq -er --arg id "$peer" '.items[] | select(.status.connectPeerID == $id) | .metadata.name')
-# Keep a real route on this peer after the managed selector disappears.
-# The Controller must wait for both live counts before it can delete BGP.
-instance=nektar-$(kubectl get nektaraddresslease "$lease" -o jsonpath='{.metadata.uid}')
-kubectl get ciliumbgpadvertisement "$instance" -o json | jq '
-    {apiVersion,kind,metadata:{name:"hold-route",labels:.metadata.labels},spec}' | kubectl create -f -
+hold_route
 kubectl delete nektaraddresslease "$lease" --wait=false
 worker ip route add 192.0.2.0/24 dev "$device" proto static
 kubectl delete nektargateway lab --wait=false
-kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=WaitingForRoutes nektargateway/lab --timeout=60s
-kubectl wait --for=delete "ciliumbgpadvertisement/$instance" --timeout=30s
-router birdc show route all | grep -q "bgp_next_hop: $inside"
-aggregate=nektar-node-$(echo "$tunnel" | jq -r .spec.nodeRef.uid)
-kubectl get ciliumbgpclusterconfig "$aggregate" -o json | jq -e --arg instance "$instance" '
-    any(.spec.bgpInstances[]; .name==$instance)' >/dev/null
-[ "$(kubectl get nektartunnel "$name" -o jsonpath='{.spec.desiredState}')" = Present ]
+held_route
 kubectl delete ciliumbgpadvertisement hold-route
 # Observe withdrawal of the blocked path before allowing GRE cleanup.
 path_withdrawn() {
@@ -389,7 +416,7 @@ inventory | jq -e '
 clean_hosts
 [ "$rp_filter" = "$(global_filters)" ]
 kubectl patch nektartunnel stale --type=merge -p '{"metadata":{"finalizers":[]}}'
-wait_for withdrawn
+wait_for prefixes
 wait_for sessions 0
 stop_bgp
 expect_empty kubectl get ciliumbgpclusterconfigs,ciliumbgppeerconfigs,ciliumbgpadvertisements,ciliumbgpnodeconfigs -o name
@@ -402,3 +429,6 @@ if [ "$(echo "$nodes" | wc -l)" -eq 10 ]; then
     . ./tests/e2e/placement.sh
 fi
 system delete pod/connect service/connect
+if [ "$(echo "$nodes" | wc -l)" -eq 10 ]; then
+    . ./tests/e2e/shared.sh
+fi

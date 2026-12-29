@@ -5,8 +5,11 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -16,6 +19,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
+	"github.com/dvzrio/nektar/internal/allocator"
+	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
+	"github.com/dvzrio/nektar/internal/cilium"
 	"github.com/dvzrio/nektar/internal/services"
 )
 
@@ -107,27 +113,197 @@ func (r *reconciler) observeHosts(ctx context.Context, g *api.NektarGateway, nod
 	return hosts, pending
 }
 
-// Hostnames own cluster-wide Cilium resources. Outer addresses are
-// reserved within a Transit Gateway, even across Node UID changes.
-func occupiedNodes(nodes []corev1.Node, leases []api.NektarAddressLease, ref api.GatewayReference, scope string) map[types.UID]bool {
-	occupied := make(map[types.UID]bool)
+func reservation(g *api.NektarGateway, n *corev1.Node, inv *tgwconnect.Inventory) api.AddressLeaseSpec {
+	return api.AddressLeaseSpec{
+		Scope: inv.Scope, GatewayRef: gatewayRef(g), NodeRef: api.NodeReference{Name: n.Name, UID: n.UID},
+		AssignmentGeneration: g.Status.LastAssignmentGeneration + 1, LocalASN: g.Spec.BGP.LocalASN,
+		ApplianceOuterAddress: internalIP(n), VPCID: inv.VPCID, TransitGatewayCIDRs: inv.OuterCIDRs(), ReturnCIDRs: g.Spec.ReturnCIDRs,
+	}
+}
+
+// Different TGWs can share a host, but neither a reused name nor a reused
+// address can inherit another node's cloud or Linux resources.
+func incompatible(a, b api.AddressLeaseSpec) error {
+	if a.NodeRef.UID != b.NodeRef.UID {
+		if a.NodeRef.Name == b.NodeRef.Name || a.ApplianceOuterAddress == b.ApplianceOuterAddress {
+			return errPlacement
+		}
+		return nil
+	}
+	left, right := strings.Split(a.Scope, "/"), strings.Split(b.Scope, "/")
+	if a.NodeRef != b.NodeRef || a.ApplianceOuterAddress != b.ApplianceOuterAddress ||
+		a.GatewayRef == b.GatewayRef || a.Scope == b.Scope || len(left) != 3 || len(right) != 3 ||
+		left[0] != right[0] || left[1] != right[1] || a.VPCID == "" || a.VPCID != b.VPCID {
+		return errPlacement
+	}
+	if a.InsideCIDR != "" && a.InsideCIDR == b.InsideCIDR {
+		return allocator.ErrExhausted
+	}
+	local, err := netip.ParseAddr(a.ApplianceOuterAddress)
+	if err != nil {
+		return errPlacement
+	}
+	// All four sets must be mutually disjoint. The link-local space is
+	// reserved for the individual /29s chosen separately by the allocator.
+	networks := slices.Concat(a.ReturnCIDRs, b.ReturnCIDRs, a.TransitGatewayCIDRs, b.TransitGatewayCIDRs)
+	if _, err := networks.Prefixes(netip.PrefixFrom(local, 32), netip.MustParsePrefix("169.254.0.0/16")); err != nil {
+		return errRoutes
+	}
+	return nil
+}
+
+func claimed(l *api.NektarAddressLease) bool {
+	return l.Status.Creating || l.Status.ConnectPeerID != "" || l.Status.TransitGatewayOuterAddress != "" || l.Status.Published
+}
+
+func earlier(a, b *api.NektarAddressLease) bool {
+	return a.CreationTimestamp.Before(&b.CreationTimestamp) ||
+		a.CreationTimestamp.Equal(&b.CreationTimestamp) && a.UID < b.UID
+}
+
+// A leader change can leave two tentative reservations. Protect any
+// possibly sent create before comparing creation time and UID.
+func reservationConflict(want api.AddressLeaseSpec, current *api.NektarAddressLease, leases []api.NektarAddressLease) error {
+	members := 0
 	for i := range leases {
-		spec := &leases[i].Spec
-		if spec.GatewayRef == ref {
+		other := &leases[i]
+		if current != nil && other.UID == current.UID {
 			continue
 		}
-		for j := range nodes {
-			n := &nodes[j]
-			if n.UID == spec.NodeRef.UID || n.Name == spec.NodeRef.Name || spec.Scope == scope && internalIP(n) == spec.ApplianceOuterAddress {
-				occupied[n.UID] = true
+		err := incompatible(want, other.Spec)
+		if current != nil && !claimed(other) {
+			if claimed(current) {
+				continue
+			}
+			if earlier(current, other) || other.Status.Draining || other.DeletionTimestamp != nil {
+				if err != nil {
+					// Keep the winner, but do not send its create until the
+					// losing reservation has actually been released.
+					return errPending
+				}
+				continue
+			}
+		}
+		if err != nil {
+			return err
+		}
+		// Pending assignments need a slot before their instance exists.
+		if other.Spec.NodeRef == want.NodeRef {
+			members++
+		}
+	}
+	if members >= cilium.MaxInstances {
+		return cilium.ErrConflict
+	}
+	return nil
+}
+
+// Count requested hosts before checking reservations. A reused name or
+// address still counts towards All even while its old lease is quarantined.
+func matchingNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]*api.NektarAddressLease) ([]*corev1.Node, error) {
+	p := g.Spec.Placement
+	selector, err := metav1.LabelSelectorAsSelector(&p.NodeSelector)
+	if err != nil || selector.Empty() {
+		return nil, errPlacement
+	}
+	var matches []*corev1.Node
+	seen := 0
+	for i := range nodes {
+		n := &nodes[i]
+		l := owned[n.UID]
+		if l != nil {
+			if !matchesHost(n, l) || l.Spec.LocalASN != g.Spec.BGP.LocalASN {
+				return nil, errPlacement
+			}
+			seen++
+		}
+		if (l != nil || !n.Spec.Unschedulable && readyNode(n)) && selector.Matches(labels.Set(n.Labels)) {
+			matches = append(matches, n)
+		}
+	}
+	if seen != len(owned) {
+		return nil, errPlacement
+	}
+	want := int(p.Replicas)
+	if p.Mode == "All" {
+		want = len(matches)
+	} else if want == 0 {
+		want = 3
+	}
+	g.Status.Desired = int32(want)
+	return matches, nil
+}
+
+// Exclude incompatible candidates. A failed inventory prevents expansion.
+func (r *reconciler) exclusions(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory, candidates []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, leases []api.NektarAddressLease, configs *cilium.Selectors) (map[types.UID]error, error) {
+	providers := make(map[string]string, len(candidates))
+	for _, n := range candidates {
+		ip := internalIP(n)
+		if id, exists := providers[ip]; exists && id != n.Spec.ProviderID {
+			return nil, errPlacement
+		}
+		providers[ip] = n.Spec.ProviderID
+	}
+	verified, err := r.cloud.VerifyNodes(ctx, inv, providers)
+	if err != nil {
+		return nil, err
+	}
+	blocked := make(map[types.UID]error)
+	for _, n := range candidates {
+		l := owned[n.UID]
+		want := reservation(g, n, inv)
+		// Check the actual claim on a shared node. A changed TGW block
+		// belongs to a replacement, which must pass its own checks.
+		claim := want
+		if l != nil {
+			claim = l.Spec
+		}
+		reason := reservationConflict(claim, l, leases)
+		if reason == nil {
+			switch {
+			case l != nil && (!slices.Equal(l.Spec.ReturnCIDRs, want.ReturnCIDRs) || l.Spec.VPCID != want.VPCID):
+				reason = tgwconnect.ErrConflict
+			case l != nil && !slices.Equal(l.Spec.TransitGatewayCIDRs, want.TransitGatewayCIDRs):
+				reason = errTransport
+			case verified[want.ApplianceOuterAddress] == tgwconnect.Unverified:
+				reason = errPlacement
+			case verified[want.ApplianceOuterAddress] == tgwconnect.OutsideTransport:
+				reason = fmt.Errorf("%w: transport does not cover node %s", errTransport, n.Name)
+			case (l == nil || !claimed(l)) && inv.ApplianceInUse(want.ApplianceOuterAddress, nil):
+				reason = errPlacement
+			case l == nil || !claimed(l):
+				reason = r.bgp.CanAdd(ctx, n, configs)
+				if reason != nil && !errors.Is(reason, cilium.ErrConflict) {
+					return nil, reason
+				}
+			}
+		}
+		if reason == nil {
+			if err := inv.CheckRoutes(g.Spec, []string{want.ApplianceOuterAddress}); err != nil {
+				reason = fmt.Errorf("%w: %w", errRoutes, err)
+			}
+		}
+		if reason == nil {
+			continue
+		}
+		blocked[n.UID] = reason
+		if l != nil {
+			if !claimed(l) {
+				if errors.Is(reason, errPending) {
+					continue
+				}
+				return nil, r.removeLease(ctx, g, inv, l)
+			}
+			if err := r.bgp.Unpublish(ctx, l); err != nil && !errors.Is(err, cilium.ErrPending) {
+				return nil, err
 			}
 		}
 	}
-	return occupied
+	return blocked, nil
 }
 
 // Unreachable reservations still consume real peer slots and subnets.
-func availableNodes(list *corev1.NodeList, owned map[types.UID]*api.NektarAddressLease) bool {
+func quarantine(owned map[types.UID]*api.NektarAddressLease) bool {
 	waiting := false
 	for id, l := range owned {
 		if l.Status.UnavailableSince == nil {
@@ -137,57 +313,26 @@ func availableNodes(list *corev1.NodeList, owned map[types.UID]*api.NektarAddres
 		if time.Since(l.Status.UnavailableSince.Time) < replacementGrace {
 			waiting = true
 		}
-		list.Items = slices.DeleteFunc(list.Items, func(n corev1.Node) bool {
-			return n.Name == l.Spec.NodeRef.Name || internalIP(&n) == l.Spec.ApplianceOuterAddress
-		})
 	}
 	return waiting
 }
 
-func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]*api.NektarAddressLease, occupied map[types.UID]bool, rows []services.Resolved) ([]*corev1.Node, error) {
-	p := g.Spec.Placement
-	selector, err := metav1.LabelSelectorAsSelector(&p.NodeSelector)
-	if err != nil || selector.Empty() {
-		return nil, errPlacement
-	}
+func selectNodes(g *api.NektarGateway, matches []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, occupied map[types.UID]error, rows []services.Resolved, inv *tgwconnect.Inventory, leases []api.NektarAddressLease) ([]*corev1.Node, error) {
+	want := int(g.Status.Desired)
 	var candidates []*corev1.Node
-	var blocked error
-	seen := 0
+	var blocked, reason error
 	scores := make(map[types.UID][32]byte)
-	for i := range nodes {
-		n := &nodes[i]
-		ip := internalIP(n)
-		ready := readyNode(n)
-		if l := owned[n.UID]; l != nil {
-			if !ready || l.Spec.NodeRef.Name != n.Name || l.Spec.ApplianceOuterAddress != ip || l.Spec.LocalASN != g.Spec.BGP.LocalASN {
-				return nil, errPlacement
+	for _, n := range matches {
+		if why := occupied[n.UID]; why != nil {
+			reason = why
+			if owned[n.UID] != nil && !errors.Is(why, errTransport) {
+				blocked = why
 			}
-			seen++
+			continue
 		}
-		if ready && (!n.Spec.Unschedulable || owned[n.UID] != nil) && selector.Matches(labels.Set(n.Labels)) {
-			// Only one Gateway can own this node's Cilium BGP configuration.
-			if occupied[n.UID] {
-				if p.Mode == "All" || owned[n.UID] != nil {
-					blocked = errPlacement
-				}
-				continue
-			}
-			candidates = append(candidates, n)
-			scores[n.UID] = sha256.Sum256([]byte(g.UID + "/" + n.UID))
-		}
+		candidates = append(candidates, n)
+		scores[n.UID] = sha256.Sum256([]byte(g.UID + "/" + n.UID))
 	}
-	want := int(p.Replicas)
-	if p.Mode == "All" {
-		want = len(candidates)
-	} else if want == 0 {
-		want = 3
-	}
-	g.Status.Desired = int32(want)
-	// Missing or unhealthy assigned nodes are not permission to destroy peers.
-	if seen != len(owned) {
-		return nil, errPlacement
-	}
-
 	order := func(a, b *corev1.Node) int {
 		x, y := scores[a.UID], scores[b.UID]
 		return bytes.Compare(x[:], y[:])
@@ -204,12 +349,36 @@ func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]
 	if blocked != nil || want < 2 || want > len(candidates) {
 		g.Status.PendingPlacement = nil
 		coverage(g, rows, candidates, incumbents)
-		return incumbents, errPlacement
+		if blocked == nil {
+			blocked = reason
+		}
+		if blocked == nil {
+			blocked = errPlacement
+		}
+		return incumbents, blocked
 	}
 	chosen := candidates
 	if want < len(candidates) {
-		chosen = choose(candidates, want, rows, owned)
-		slices.SortFunc(chosen, order)
+		available := candidates
+		for {
+			chosen = choose(available, want, rows, owned)
+			slices.SortFunc(chosen, order)
+			// A shared node may already use the last free /29 on another
+			// TGW. Re-rank without that candidate before requesting disruption.
+			if len(available) == want || len(leases) == 0 {
+				break
+			}
+			_, successors, need := nextStep(chosen, owned, rows)
+			if need == 0 {
+				break
+			}
+			_, err := nextLease(g, successors, leases, inv, need)
+			conflict, ok := errors.AsType[*allocator.HostConflict](err)
+			if !ok {
+				break
+			}
+			available = slices.DeleteFunc(slices.Clone(available), func(n *corev1.Node) bool { return n.UID == conflict.Node.UID })
+		}
 	}
 	// A scheduling blip should withdraw a route, not recycle a Connect peer.
 	// Only wait on endpoint-driven changes to a complete, still eligible set.
@@ -244,10 +413,10 @@ func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]
 
 // Rank sets, not individual nodes. One path for every Service takes priority
 // over adding a second path anywhere. Extra paths never justify a move.
-type rank struct{ reachable, redundant, spread, retained int }
+type rank struct{ reachable, redundant, spread, claimed, retained int }
 
 func (a rank) compare(b rank) int {
-	return cmp.Or(cmp.Compare(a.reachable, b.reachable), cmp.Compare(a.redundant, b.redundant), cmp.Compare(a.spread, b.spread), cmp.Compare(a.retained, b.retained))
+	return cmp.Or(cmp.Compare(a.reachable, b.reachable), cmp.Compare(a.redundant, b.redundant), cmp.Compare(a.spread, b.spread), cmp.Compare(a.claimed, b.claimed), cmp.Compare(a.retained, b.retained))
 }
 
 func choose(nodes []*corev1.Node, want int, rows []services.Resolved, owned map[types.UID]*api.NektarAddressLease) []*corev1.Node {
@@ -278,7 +447,10 @@ func choose(nodes []*corev1.Node, want int, rows []services.Resolved, owned map[
 		zone := n.Labels[corev1.LabelTopologyZone]
 		zones[zone] += delta
 		score.spread -= delta * min(zones[zone], zones[zone]-delta)
-		if owned[n.UID] != nil {
+		if l := owned[n.UID]; l != nil {
+			if claimed(l) {
+				score.claimed += delta
+			}
 			score.retained += delta
 		}
 	}

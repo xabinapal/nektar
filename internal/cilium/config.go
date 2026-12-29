@@ -6,7 +6,6 @@ import (
 	"reflect"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -41,6 +40,7 @@ type Client struct {
 // Selectors holds the cluster-wide selector snapshot for a single pass.
 type Selectors struct {
 	configs, nodes unstructured.UnstructuredList
+	hosts          map[string]types.UID
 }
 
 // Keep the Cilium v2 wire format at the Kubernetes API boundary.
@@ -137,16 +137,23 @@ func (s *Selectors) nodeLabels(ctx context.Context, reader client.Reader, n *cor
 	if host == "" {
 		return nil, ErrConflict
 	}
-	var matches corev1.NodeList
-	if err := reader.List(ctx, &matches, client.MatchingLabels{corev1.LabelHostname: host}); err != nil {
-		return nil, err
-	}
-	if len(matches.Items) != 1 || matches.Items[0].UID != n.UID {
-		return nil, ErrConflict
-	}
 	if s.configs.GetKind() == "" {
 		// A failed list must never leave a partial snapshot for another lease.
 		var next Selectors
+		var all corev1.NodeList
+		if err := reader.List(ctx, &all); err != nil {
+			return nil, err
+		}
+		next.hosts = make(map[string]types.UID, len(all.Items))
+		for i := range all.Items {
+			node := &all.Items[i]
+			key := node.Labels[corev1.LabelHostname]
+			if _, exists := next.hosts[key]; exists {
+				next.hosts[key] = ""
+			} else {
+				next.hosts[key] = node.UID
+			}
+		}
 		next.nodes.SetGroupVersionKind(schema.GroupVersionKind{Group: "cilium.io", Version: "v2", Kind: "CiliumNodeList"})
 		next.configs.SetGroupVersionKind(schema.GroupVersionKind{Group: "cilium.io", Version: "v2", Kind: clusterConfig + "List"})
 		if err := reader.List(ctx, &next.nodes); err != nil {
@@ -156,6 +163,9 @@ func (s *Selectors) nodeLabels(ctx context.Context, reader client.Reader, n *cor
 			return nil, err
 		}
 		*s = next
+	}
+	if s.hosts[host] != n.UID {
+		return nil, ErrConflict
 	}
 	var result labels.Set
 	for i := range s.nodes.Items {
@@ -180,10 +190,7 @@ func (s *Selectors) nodeLabels(ctx context.Context, reader client.Reader, n *cor
 	return result, nil
 }
 
-func (r Client) checkSelectors(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, snapshot *Selectors) error {
-	if n.Name != l.Spec.NodeRef.Name || n.UID != l.Spec.NodeRef.UID {
-		return ErrConflict
-	}
+func (r Client) checkNode(ctx context.Context, n *corev1.Node, snapshot *Selectors) error {
 	actual, err := snapshot.nodeLabels(ctx, r.Reader, n)
 	if err != nil {
 		return err
@@ -191,7 +198,7 @@ func (r Client) checkSelectors(ctx context.Context, n *corev1.Node, l *api.Nekta
 	configs := &snapshot.configs
 	for i := range configs.Items {
 		other := &configs.Items[i]
-		if other.GetName() == nodeName(l) {
+		if other.GetName() == nodeName(n.UID) {
 			continue
 		}
 		raw, _, err := unstructured.NestedMap(other.Object, "spec", "nodeSelector")
@@ -208,6 +215,39 @@ func (r Client) checkSelectors(ctx context.Context, n *corev1.Node, l *api.Nekta
 		if err != nil || match.Matches(actual) {
 			return ErrConflict
 		}
+	}
+	return nil
+}
+
+// Check the actual selector and membership before expanding cloud resources.
+// Configure repeats the checks against a fresh aggregate before writing.
+func (r Client) CanAdd(ctx context.Context, n *corev1.Node, snapshot *Selectors) error {
+	if err := r.checkNode(ctx, n, snapshot); err != nil {
+		return err
+	}
+	m, err := r.members(ctx, api.NodeReference{Name: n.Name, UID: n.UID})
+	if err != nil {
+		return err
+	}
+	if !m.canJoin() {
+		return ErrConflict
+	}
+	if m.config.GetUID() != "" {
+		selector, _, _ := unstructured.NestedMap(m.config.Object, "spec", "nodeSelector")
+		if !reflect.DeepEqual(selector, nodeSelector(n.Labels[corev1.LabelHostname])) {
+			return ErrConflict
+		}
+	}
+	_, err = r.nodeBGP(ctx, n.Name, m.config)
+	return err
+}
+
+func (r Client) checkSelectors(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, snapshot *Selectors) error {
+	if n.Name != l.Spec.NodeRef.Name || n.UID != l.Spec.NodeRef.UID {
+		return ErrConflict
+	}
+	if err := r.checkNode(ctx, n, snapshot); err != nil {
+		return err
 	}
 	var ads unstructured.UnstructuredList
 	ads.SetGroupVersionKind(schema.GroupVersionKind{Group: "cilium.io", Version: "v2", Kind: advertisement + "List"})
@@ -231,20 +271,25 @@ func peerSpec(l *api.NektarAddressLease, device string) object {
 	}
 }
 
-func (r Client) nodeBGP(ctx context.Context, node string) (*unstructured.Unstructured, error) {
+// Pass the aggregate to verify Cilium's projection. A drain must also
+// inspect stale or ownerless objects for the exact departing member.
+func (r Client) nodeBGP(ctx context.Context, node string, owner *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	u := resource(nodeConfig, node)
 	err := r.Reader.Get(ctx, client.ObjectKey{Name: node}, u)
-	if apierrors.IsNotFound(err) {
-		return nil, nil
+	if err != nil {
+		return nil, client.IgnoreNotFound(err)
 	}
-	return u, err
+	if owner != nil && (owner.GetUID() == "" || !metav1.IsControlledBy(u, owner) || u.GetDeletionTimestamp() != nil) {
+		return nil, ErrConflict
+	}
+	return u, nil
 }
 
 func (r Client) Configure(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, selectors *Selectors, expected int32) (api.BGPStatus, error) {
 	if err := r.checkSelectors(ctx, n, l, selectors); err != nil {
 		return api.BGPStatus{}, err
 	}
-	m, err := r.members(ctx, l)
+	m, err := r.members(ctx, l.Spec.NodeRef)
 	if err != nil {
 		return api.BGPStatus{}, err
 	}
@@ -261,14 +306,11 @@ func (r Client) observed(ctx context.Context, cfg *unstructured.Unstructured, l 
 	if !effective(cfg, l, t) {
 		return api.BGPStatus{}, ErrConflict
 	}
-	u, err := r.nodeBGP(ctx, l.Spec.NodeRef.Name)
+	u, err := r.nodeBGP(ctx, l.Spec.NodeRef.Name, cfg)
 	if err != nil {
 		return api.BGPStatus{}, err
 	}
 	if u != nil {
-		if !metav1.IsControlledBy(u, cfg) || u.GetDeletionTimestamp() != nil {
-			return api.BGPStatus{}, ErrConflict
-		}
 		if _, present := instance(u, "spec", bgpName(l)); !present {
 			// A new member can lag its siblings. Ignore stale status until
 			// Cilium projects the requested instance.
@@ -281,14 +323,14 @@ func (r Client) observed(ctx context.Context, cfg *unstructured.Unstructured, l 
 }
 
 func (r Client) Remove(ctx context.Context, l *api.NektarAddressLease, lost bool) error {
-	m, err := r.members(ctx, l)
+	m, err := r.members(ctx, l.Spec.NodeRef)
 	if err != nil {
 		return err
 	}
 	if err := r.change(ctx, m, l, "", nil); err != nil {
 		return err
 	}
-	u, err := r.nodeBGP(ctx, l.Spec.NodeRef.Name)
+	u, err := r.nodeBGP(ctx, l.Spec.NodeRef.Name, nil)
 	if err != nil {
 		return err
 	}
@@ -296,7 +338,7 @@ func (r Client) Remove(ctx context.Context, l *api.NektarAddressLease, lost bool
 		owner := metav1.GetControllerOf(u)
 		_, desired := instance(u, "spec", bgpName(l))
 		_, applied := instance(u, "status", bgpName(l))
-		if (desired || applied) && (!lost || owner != nil && owner.Name == nodeName(l)) {
+		if (desired || applied) && (!lost || owner != nil && owner.Name == nodeName(l.Spec.NodeRef.UID)) {
 			return ErrPending
 		}
 	}
@@ -327,7 +369,7 @@ func (r Client) HasSession(ctx context.Context, n *corev1.Node, l *api.NektarAdd
 	if err := r.checkSelectors(ctx, n, l, selectors); err != nil {
 		return false, err
 	}
-	m, err := r.members(ctx, l)
+	m, err := r.members(ctx, l.Spec.NodeRef)
 	if err != nil {
 		return false, err
 	}

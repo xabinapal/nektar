@@ -54,7 +54,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		hosts, hostErr = r.observeHosts(ctx, g, list.Items, nodeErr, local)
 	}
 	snapshot, readErr := r.services(ctx, g)
-	if err := r.restrict(ctx, g, local, hosts, snapshot, &configs); err != nil {
+	if err := r.restrict(ctx, g, leases.Items, hosts, snapshot, &configs); err != nil {
 		return err
 	}
 	if readErr != nil {
@@ -62,13 +62,6 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	}
 	if hostErr != nil {
 		return hostErr
-	}
-	owned := make(map[types.UID]*api.NektarAddressLease)
-	for _, l := range local {
-		if owned[l.Spec.NodeRef.UID] != nil {
-			return tgwconnect.ErrConflict
-		}
-		owned[l.Spec.NodeRef.UID] = l
 	}
 	rows := snapshot.rows
 
@@ -102,11 +95,25 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		}
 		counts[ref.ID] = 0
 	}
-	for _, l := range owned {
+	owned := make(map[types.UID]*api.NektarAddressLease)
+	for _, l := range local {
 		id := l.Spec.ConnectAttachmentID
 		if _, ok := counts[id]; !ok || l.Spec.Scope != inv.Scope {
 			return tgwconnect.ErrConflict
 		}
+		if other := owned[l.Spec.NodeRef.UID]; other != nil {
+			if claimed(l) && claimed(other) {
+				return tgwconnect.ErrConflict
+			}
+			if claimed(l) || !claimed(other) && earlier(l, other) {
+				l = other
+			}
+			if hold != nil {
+				return hold
+			}
+			return r.removeLease(ctx, g, inv, l)
+		}
+		owned[l.Spec.NodeRef.UID] = l
 		counts[id]++
 	}
 	// Finish a committed retirement even if demand has already returned.
@@ -144,23 +151,22 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		// Finish one committed drain even after rollback. Never reuse
 		// the retiring node while refreshing the surviving paths.
 		for id, l := range owned {
-			if l.Status.Draining {
+			if l.Status.Draining || l.DeletionTimestamp != nil && !claimed(l) {
 				hold = r.removeLease(ctx, g, inv, l)
 				delete(owned, id)
-				list.Items = slices.DeleteFunc(list.Items, func(n corev1.Node) bool { return n.UID == id })
 				break
 			}
 		}
 	}
 
 	var changed *api.NektarAddressLease
-	var address string
+	var changedNode *corev1.Node
 	for i := range list.Items {
 		n := &list.Items[i]
 		l := owned[n.UID]
 		if l != nil && l.Status.UnavailableSince != nil && time.Since(l.Status.UnavailableSince.Time) >= replacementGrace &&
 			readyNode(n) && internalIP(n) != l.Spec.ApplianceOuterAddress {
-			changed, address = l, internalIP(n)
+			changed, changedNode = l, n
 			break
 		}
 	}
@@ -174,12 +180,19 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			}
 		}
 	}
-	waiting := availableNodes(&list, owned)
+	waiting := quarantine(owned)
+	matches, err := matchingNodes(g, list.Items, owned)
+	if err != nil {
+		return err
+	}
 	if inv.ASN == int64(g.Spec.BGP.LocalASN) {
 		return fmt.Errorf("eBGP requires different ASNs")
 	}
-	occupied := occupiedNodes(list.Items, leases.Items, gatewayRef(g), inv.Scope)
-	nodes, blocked := selectNodes(g, list.Items, owned, occupied, rows)
+	occupied, err := r.exclusions(ctx, g, inv, matches, owned, leases.Items, &configs)
+	if err != nil {
+		return err
+	}
+	nodes, blocked := selectNodes(g, matches, owned, occupied, rows, inv, leases.Items)
 	if waiting {
 		blocked = errUnavailable
 	}
@@ -189,23 +202,12 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			return l == nil || l.Status.TransitGatewayOuterAddress == ""
 		})
 	}
-	addresses := make([]string, len(nodes))
-	for i, n := range nodes {
-		addresses[i] = internalIP(n)
-	}
-	if err := inv.CheckRoutes(g.Spec, addresses); err != nil {
-		return fmt.Errorf("%w: %w", errRoutes, err)
-	}
-	if err := r.cloud.VerifyNodes(ctx, inv, addresses); err != nil {
-		return err
-	}
-
 	pending, err := r.refreshPeers(ctx, g, inv, nodes, owned, routed, rows, &configs)
 	if err != nil || hold != nil {
 		return errors.Join(hold, err)
 	}
 
-	retiring, need := nextStep(nodes, owned, rows)
+	retiring, successors, need := nextStep(nodes, owned, rows)
 	free, target, err := r.balanceAttachments(ctx, g, inv, found, counts, need, blocked == nil)
 	if err != nil {
 		return err
@@ -220,23 +222,32 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		}
 		rejected = l.Spec.ConnectAttachmentID
 	}
-	var next *api.NektarAddressLease
 	if blocked == nil && rejected == "" && need > 0 {
-		next, err = nextLease(g, nodes, owned, leases.Items, inv, need)
-		if err == nil && free < need {
-			err = r.addAttachment(ctx, g)
-		}
+		err = r.expand(ctx, g, inv, successors, need, free, target)
 	}
 	capacityBlocked := errors.Is(err, allocator.ErrExhausted) || tgwconnect.Rejection(err) == "CapacityBlocked"
 	// A changed primary address invalidates the immutable peer. Use spare
 	// capacity first and let other peers refresh while its cleanup waits.
 	if changed != nil && (need == 0 || blocked != nil || capacityBlocked) {
-		if err := r.cloud.VerifyNodes(ctx, inv, []string{address}); err != nil {
+		address := internalIP(changedNode)
+		verified, err := r.cloud.VerifyNodes(ctx, inv, map[string]string{address: changedNode.Spec.ProviderID})
+		if err != nil {
 			return err
+		}
+		if verified[address] != tgwconnect.Covered {
+			return errPlacement
 		}
 		return r.removeLease(ctx, g, inv, changed)
 	}
 	if blocked != nil {
+		for id, reason := range occupied {
+			if l := owned[id]; l != nil && errors.Is(reason, errTransport) {
+				if approved(l, "allow-disruption") {
+					return r.removeLease(ctx, g, inv, l)
+				}
+				return fmt.Errorf("%w: %w on %s (lease %s)", errDisruption, errTransport, l.Spec.NodeRef.Name, l.Name)
+			}
+		}
 		return blocked
 	}
 	if capacityBlocked {
@@ -247,25 +258,15 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			return fmt.Errorf("%w: no spare for %s (lease %s)", errDisruption, l.Spec.NodeRef.Name, l.Name)
 		}
 	}
-	if err != nil {
+	if err != nil || retiring == nil {
 		return err
 	}
-	if next == nil {
-		if retiring == nil {
-			return nil
-		}
+	if claimed(retiring) {
 		if err := r.replacementReady(ctx, g, nodes, owned); err != nil {
 			return err
 		}
-		return r.removeLease(ctx, g, inv, retiring)
 	}
-	next.Spec.ConnectAttachmentID = target
-	controllerutil.AddFinalizer(next, finalizer)
-	if err := r.Create(ctx, next); err != nil {
-		return err
-	}
-	g.Status.LastAssignmentGeneration = next.Spec.AssignmentGeneration
-	return errPending
+	return r.removeLease(ctx, g, inv, retiring)
 }
 
 // Refresh every bound path before attempting a create. A failed observation
@@ -330,6 +331,31 @@ func (r *reconciler) balanceAttachments(ctx context.Context, g *api.NektarGatewa
 	return free, target, nil
 }
 
+func (r *reconciler) expand(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory,
+	successors []*corev1.Node, need, free int, target string,
+) error {
+	// Publication can involve several API calls. Re-read all reservations
+	// before requesting capacity or committing the next lease.
+	var fresh api.NektarAddressLeaseList
+	if err := r.reader.List(ctx, &fresh); err != nil {
+		return err
+	}
+	next, err := nextLease(g, successors, fresh.Items, inv, need)
+	if err != nil || next == nil {
+		return err
+	}
+	if free < need {
+		return r.addAttachment(ctx, g)
+	}
+	next.Spec.ConnectAttachmentID = target
+	controllerutil.AddFinalizer(next, finalizer)
+	if err := r.Create(ctx, next); err != nil {
+		return err
+	}
+	g.Status.LastAssignmentGeneration = next.Spec.AssignmentGeneration
+	return errPending
+}
+
 func disruptiveCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, attachment string) *api.NektarAddressLease {
 	var first *api.NektarAddressLease
 	for id, l := range owned {
@@ -354,37 +380,44 @@ func disruptiveCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAd
 // Keep one spare during replacement. If several Local Services are moving,
 // retire a peer only when its still eligible Services have a successor.
 // replacementReady checks the actual sessions and route counts before drain.
-func nextStep(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, rows []services.Resolved) (*api.NektarAddressLease, int) {
+func nextStep(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, rows []services.Resolved) (*api.NektarAddressLease, []*corev1.Node, int) {
 	selected := make(map[types.UID]bool, len(nodes))
-	missing := 0
+	var missing []*corev1.Node
 	for _, n := range nodes {
 		selected[n.UID] = true
 		if owned[n.UID] == nil {
-			missing++
+			missing = append(missing, n)
 		}
 	}
 	growth := len(nodes) - len(owned)
-	if growth == missing { // no retiring peers
-		return nil, missing
+	if growth == len(missing) { // no retiring peers
+		return nil, missing, growth
 	}
-	if growth < 0 && missing < len(nodes) {
-		if l := retirementCandidate(nodes, owned, rows, selected, missing, ""); l != nil {
-			return l, 0
+	// A rejected create can occupy the last slot without serving a path.
+	for id, l := range owned {
+		if !selected[id] && !claimed(l) {
+			return l, nil, 0
 		}
 	}
-	// A hash-first choice can consume the only spare without freeing a
-	// single incumbent. Prefer the first successor that unlocks a drain.
-	if missing > 1 && len(rows) > 0 {
-		for i, n := range nodes {
-			if owned[n.UID] == nil && retirementCandidate(nodes, owned, rows, selected, missing-1, n.UID) != nil {
-				nodes[0], nodes[i] = nodes[i], nodes[0]
-				break
+	if growth < 0 && len(missing) < len(nodes) {
+		if l := retirementCandidate(nodes, owned, rows, selected, len(missing), ""); l != nil {
+			return l, nil, 0
+		}
+	}
+	// With one spare, prefer successors that unlock a drain. Keep them
+	// in placement order so a host-local /29 conflict can skip one.
+	if growth <= 1 && len(missing) > 1 && len(rows) > 0 {
+		var successors []*corev1.Node
+		for _, n := range missing {
+			if retirementCandidate(nodes, owned, rows, selected, len(missing)-1, n.UID) != nil {
+				successors = append(successors, n)
 			}
 		}
+		if len(successors) != 0 {
+			return nil, successors, 1
+		}
 	}
-	// After an approved disruptive drain, use the freed slot before
-	// asking permission to retire another incumbent.
-	return nil, max(1, growth)
+	return nil, missing, max(1, growth)
 }
 
 func retirementCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, rows []services.Resolved, selected map[types.UID]bool, missing int, incoming types.UID) *api.NektarAddressLease {
@@ -419,34 +452,29 @@ func retirementCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAd
 
 // Check the whole pool before creating a billable attachment. Commit only
 // the next reservation so concurrent Gateways race on the Kubernetes name.
-func nextLease(g *api.NektarGateway, nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, leases []api.NektarAddressLease, inv *tgwconnect.Inventory, need int) (*api.NektarAddressLease, error) {
+func nextLease(g *api.NektarGateway, successors []*corev1.Node, leases []api.NektarAddressLease, inv *tgwconnect.Inventory, need int) (*api.NektarAddressLease, error) {
 	blocks, err := inv.Networks()
 	if err != nil {
 		return nil, err
 	}
-	var next *api.NektarAddressLease
-	for _, n := range nodes {
-		if owned[n.UID] != nil {
-			continue
-		}
-		l, err := allocator.Next(inv.Cluster, g.Spec.AWS.TransitGatewayConnect.InsidePool, api.AddressLeaseSpec{
-			Scope: inv.Scope, GatewayRef: gatewayRef(g), NodeRef: api.NodeReference{Name: n.Name, UID: n.UID},
-			AssignmentGeneration: g.Status.LastAssignmentGeneration + 1, LocalASN: g.Spec.BGP.LocalASN,
-			ApplianceOuterAddress: internalIP(n),
-		}, leases, blocks)
-		if err != nil {
+	var holders []api.AddressLeaseSpec
+	for _, n := range successors {
+		want := reservation(g, n, inv)
+		if err := reservationConflict(want, nil, leases); err != nil {
 			return nil, err
 		}
-		if next == nil {
-			next = l
+		holders = append(holders, want)
+		if len(holders) < need {
+			continue
 		}
-		need--
-		if need == 0 {
-			break
+		var next *api.NektarAddressLease
+		next, err = allocator.Next(inv.Cluster, g.Spec.AWS.TransitGatewayConnect.InsidePool, holders, leases, blocks)
+		if _, conflict := errors.AsType[*allocator.HostConflict](err); need != 1 || !conflict {
+			return next, err
 		}
-		blocks = append(blocks, l.Spec.InsideCIDR)
+		holders = holders[:0]
 	}
-	return next, nil
+	return nil, err
 }
 
 func (r *reconciler) addAttachment(ctx context.Context, g *api.NektarGateway) error {
@@ -486,6 +514,15 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwcon
 	if err != nil {
 		return err
 	}
+	if inv.ApplianceInUse(l.Spec.ApplianceOuterAddress, p) {
+		if !claimed(l) && p == nil {
+			return r.removeLease(ctx, g, inv, l)
+		}
+		if err := r.bgp.Unpublish(ctx, l); err != nil {
+			return err
+		}
+		return errPlacement
+	}
 	if p == nil {
 		if l.Status.Creating || l.Status.ConnectPeerID != "" {
 			return errUncertain
@@ -502,6 +539,16 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwcon
 		if inv.Count(l.Spec.ConnectAttachmentID) >= peersPerAttachment {
 			// A foreign peer took the slot before our first write. Replan on another attachment.
 			return r.removeLease(ctx, g, inv, l)
+		}
+		var fresh api.NektarAddressLeaseList
+		if err := r.reader.List(ctx, &fresh); err != nil {
+			return err
+		}
+		if err := reservationConflict(l.Spec, l, fresh.Items); err != nil {
+			return err
+		}
+		if err := r.bgp.CanAdd(ctx, n, &cilium.Selectors{}); err != nil {
+			return err
 		}
 		l.Status.Creating = true
 		if err := r.Status().Update(ctx, l); err != nil {

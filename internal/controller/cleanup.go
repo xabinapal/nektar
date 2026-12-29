@@ -45,6 +45,14 @@ func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv 
 	if err != nil {
 		return err
 	}
+	// An unsent reservation has no host to drain. After a leader change
+	// its tunnel name could even belong to the winner of the same generation.
+	if !claimed(l) {
+		if p != nil {
+			return tgwconnect.ErrConflict
+		}
+		return r.releaseLease(ctx, l)
+	}
 	if l.Status.Creating {
 		if p == nil {
 			return errUncertain
@@ -92,8 +100,13 @@ func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv 
 		}
 		return errPending
 	}
+	return r.releaseLease(ctx, l)
+}
+
+func (r *reconciler) releaseLease(ctx context.Context, l *api.NektarAddressLease) error {
+	var err error
 	if l.DeletionTimestamp == nil {
-		err = r.Delete(ctx, l, client.Preconditions{UID: &l.UID})
+		err = r.Delete(ctx, l, client.Preconditions{UID: &l.UID, ResourceVersion: &l.ResourceVersion})
 	} else if controllerutil.RemoveFinalizer(l, finalizer) {
 		err = r.Update(ctx, l)
 	}

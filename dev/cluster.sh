@@ -10,8 +10,21 @@ run_kind() {
     go run sigs.k8s.io/kind@v0.33.0 "$@"
 }
 
+side() {
+    gw=$1
+    suffix=
+    client_net=203.0.113
+    if [ "$gw" = partner ]; then
+        suffix=-partner
+        client_net=198.18.40
+    fi
+    edge=nektar-router$suffix
+    client=nektar-client$suffix
+}
+
+side lab
 router() {
-    docker exec nektar-router "$@"
+    docker exec "$edge" "$@"
 }
 
 check_mtu() (
@@ -20,9 +33,9 @@ check_mtu() (
         [.items[] | select(.metadata.name != "stale" and .status.mtu > 0)] |
         select(length==$count)[] | [.spec.gre.localAddress,.status.mtu] | @tsv')
     while read -r inside mtu; do
-        docker exec nektar-client ping -M do -s "$((mtu - 28))" -c 1 -W 2 "$inside" >/dev/null
+        docker exec "$client" ping -M do -s "$((mtu - 28))" -c 1 -W 2 "$inside" >/dev/null
         # Probe through any cached PMTU so a repeat run still gets the router's ICMP.
-        reply=$(docker exec nektar-client ping -M probe -s "$((mtu - 27))" -c 1 -W 2 "$inside" 2>&1 || true)
+        reply=$(docker exec "$client" ping -M probe -s "$((mtu - 27))" -c 1 -W 2 "$inside" 2>&1 || true)
         echo "$reply" | grep -Fq "Frag needed and DF set (mtu = $mtu)"
         echo "Verified DF boundary at $mtu bytes via $inside"
     done <<EOF
@@ -33,10 +46,10 @@ EOF
 check_tunnels() (
     check_mtu 2
     # Interface-bound probes work even before the router learns the VIP.
-    for dev in gre1 gre2; do
+    for dev in $(echo "$active_peers" | jq -r '.[].Device'); do
         router curl -fsS --interface "if!$dev" --max-time 3 --retry 4 --retry-all-errors \
             "http://$vip:8080/hostname" | grep -Fxq echo
-        printf hostname | docker exec -i nektar-router socat -t 2 - \
+        printf hostname | docker exec -i "$edge" socat -t 2 - \
             "UDP4:$vip:8080,so-bindtodevice=$dev,readbytes=4" | grep -Fxq echo
     done
 )
@@ -58,14 +71,6 @@ sessions() (
         END { exit !(header && up+0==want) }'
 )
 
-ecmp() {
-    router ip -j route show exact "$vip/32" | jq -e '
-        length == 1 and .[0].protocol == "bird" and
-        (.[0].nexthops // [] | map([.dev, .gateway, .weight]) | sort) ==
-        [["gre1", "169.254.100.1", 1], ["gre2", "169.254.100.9", 1]]
-    ' >/dev/null
-}
-
 if [ "$1" = up ] && ! [ "${KIND_NODES:-2}" -ge 2 ] 2>/dev/null; then
     echo "KIND_NODES must be an integer of at least two" >&2
     exit 1
@@ -77,6 +82,16 @@ if [ -n "$network" ]; then
     owner=$(docker network inspect nektar -f '{{index .Labels "nektar.checkout"}}')
     [ "$owner" = "$PWD" ] || { echo "Docker network nektar belongs to another checkout" >&2; exit 1; }
     [ "$1" != up ] || { echo "Lab already exists. Run make dev-down before rebuilding it." >&2; exit 1; }
+    # Kind selects by cluster label alone, including stopped nodes.
+    bridge=$(docker network inspect nektar -f '{{.Id}}')
+    nodes=$(docker ps -aq --filter label=io.x-k8s.kind.cluster=nektar)
+    for node in $nodes; do
+        attached=$(docker inspect -f '{{with .NetworkSettings.Networks.nektar}}{{.NetworkID}}{{end}}' "$node")
+        [ -n "$bridge" ] && [ "$attached" = "$bridge" ] || {
+            echo "Cannot verify Kind node $node on the checkout's network" >&2
+            exit 1
+        }
+    done
 else
     [ "$1" != down ] || exit 0
     [ "$1" = up ] || { echo "Run make dev-up first" >&2; exit 1; }
@@ -85,7 +100,6 @@ else
     docker network create --label "nektar.checkout=$PWD" nektar
 fi
 
-clients=$(docker network ls -q --filter 'name=^nektar-clients$' --filter "label=nektar.checkout=$PWD")
 case "$1" in
     up)
         mkdir -p .local
@@ -99,10 +113,7 @@ case "$1" in
             --set k8sServiceHost="$gateway" --wait --timeout 10m
         kubectl wait --for=condition=Ready nodes --all --timeout=2m
         kubectl -n kube-system rollout status deployment/coredns --timeout=2m
-        if [ -z "$clients" ]; then
-            docker network create --subnet 203.0.113.0/24 --label "nektar.checkout=$PWD" nektar-clients
-        fi
-        sh dev/peer.sh
+        sh dev/peer.sh "" 203.0.113 198.18.30
         kubectl apply -f dev/scenarios/echo.yaml
         kubectl wait --for=condition=Ready pod/echo --timeout=2m
 
@@ -127,22 +138,29 @@ case "$1" in
         kubectl get nektargateways
         kubectl get ciliumbgpnodeconfigs,ciliumbgpadvertisements
         kubectl get nektartunnels,nektaraddressleases
-        router ip -br addr
-        if router test -S /run/bird.ctl; then
-            router birdc show protocols
-            router birdc show route all
-        fi
-        router ip route
+        for name in lab partner; do
+            side "$name"
+            if ! docker ps -q --filter "name=^/$edge$" --filter "label=nektar.checkout=$PWD" | grep -q .; then continue; fi
+            echo "$edge"
+            router ip -br addr
+            if router test -S /run/bird.ctl; then
+                router birdc show protocols
+                router birdc show route all
+            fi
+            router ip route
+        done
         ;;
     test|reliability)
         . ./tests/e2e/operator.sh
         ;;
     down)
-        for id in $(docker ps -q --filter 'name=^/nektar-(client|router)$' --filter "label=nektar.checkout=$PWD"); do
+        for id in $(docker ps -q --filter 'name=^/nektar-(client|router)(-partner)?$' --filter "label=nektar.checkout=$PWD"); do
             docker rm -f "$id"
         done
-        if [ -n "$clients" ]; then docker network rm "$clients"; fi
-        run_kind delete cluster --name nektar
-        docker network rm nektar
+        for id in $(docker network ls -q --filter 'name=^nektar-clients(-partner)?$' --filter "label=nektar.checkout=$PWD"); do
+            docker network rm "$id"
+        done
+        if [ -n "$nodes" ]; then run_kind delete cluster --name nektar; fi
+        docker network rm "$bridge"
         ;;
 esac

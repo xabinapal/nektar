@@ -40,20 +40,20 @@ test_local() {
     backends=$(kubectl get pods -l app=local -o json | jq -r --argjson nodes "$gateways" '
         .items[] | select(.spec.nodeName | IN($nodes[])) | .metadata.name' | sort)
     # Check that flows reach every selected node and preserve client identity.
-    reached=$(docker exec nektar-client sh -ec '
+    reached=$(docker exec "$client" sh -ec '
         for i in $(seq 1 128); do
             curl -fsS --max-time 2 "http://$1:8080/hostname"
             echo
         done
     ' sh "$vip")
     [ "$(echo "$reached" | sort -u)" = "$backends" ]
-    docker exec nektar-client curl -fsS --max-time 2 "http://$vip:8080/clientip" | grep -q '^203\.0\.113\.3:'
+    docker exec "$client" curl -fsS --max-time 2 "http://$vip:8080/clientip" | grep -q '^203\.0\.113\.3:'
     echo "Local reached all $1 gateway backends with the original client address"
 
     kubectl label pod "$(echo "$backends" | head -1)" receive-
     wait_for local_paths "$(($1 - 1))"
     kubectl label pod $backends receive- >/dev/null
-    wait_for withdrawn
+    wait_for prefixes
     sessions "$(($1 * 2))"
     kubectl label pod $backends receive=yes >/dev/null
     wait_for local_paths "$1"
@@ -81,8 +81,8 @@ steady_paths() {
     router ip -j route show exact 198.51.100.11/32 | jq -e '.[0].nexthops | length==4' >/dev/null
 }
 wait_for steady_paths
-trap 'docker exec nektar-client touch /tmp/stop' EXIT
-docker exec nektar-client sh -ec '
+trap 'docker exec "$client" touch /tmp/stop' EXIT
+docker exec "$client" sh -ec '
     rm -f /tmp/stop
     count=0
     while [ ! -e /tmp/stop ]; do
@@ -117,19 +117,16 @@ moved() {
 }
 wait_for moved
 assignments | jq -e --argjson old "$fixed" '(. - $old) | length == 2' >/dev/null
-docker exec nektar-client curl -fsS --max-time 2 "http://$vip:8080/clientip" | grep -q '^203\.0\.113\.3:'
+docker exec "$client" curl -fsS --max-time 2 "http://$vip:8080/clientip" | grep -q '^203\.0\.113\.3:'
 kubectl label pod $backends receive=yes >/dev/null
 echo "Recovered two Local paths after losing all four gateway endpoints"
 
-# Hold a retirement after host removal was requested, then restore the
-# original selector. Cleanup must finish before the node is selected again.
+# Hold the old Tunnel until we roll the selector back. A foreign route
+# would put the host into quarantine before the drain can start.
 fixed=$(assignments)
-retire=$(echo "$fixed" | jq -r '.[0].spec.nodeRef.name')
-old=$(echo "$fixed" | jq -r '.[0].uid')
-tunnel=$(kubectl get nektartunnels -o json | jq -ce --arg uid "$old" '.items[]|select(.metadata.uid==$uid)')
-device=$(echo "$tunnel" | jq -r .status.interface)
-name=$(echo "$tunnel" | jq -r .metadata.name)
-docker exec "$retire" ip route add 192.0.2.0/24 dev "$device" proto static
+name=$(kubectl get nektartunnels -o json | jq -er --arg uid "$(echo "$fixed" | jq -r '.[0].uid')" '
+    .items[]|select(.metadata.uid==$uid)|.metadata.name')
+hold_tunnel
 select_hosts() {
     kubectl patch nektargateway lab --type=merge -p "$(jq -cn --argjson names "$1" '
         {spec:{placement:{replicas:($names|length),nodeSelector:{matchExpressions:[
@@ -137,16 +134,16 @@ select_hosts() {
 }
 select_hosts "$(echo "$fixed" | jq '[.[].spec.nodeRef.name]')"
 select_hosts "$(echo "$fixed" | jq '[.[1:][].spec.nodeRef.name]')"
-kubectl wait --for=jsonpath='{.spec.desiredState}'=Absent "nektartunnel/$name" --timeout=90s
+wait_for released
 select_hosts "$(echo "$fixed" | jq '[.[].spec.nodeRef.name]')"
-docker exec "$retire" ip route del 192.0.2.0/24 dev "$device"
+release_tunnel
 kubectl wait --for=delete "nektartunnel/$name" --timeout=60s
 restored() {
     sync_bgp && converged 4 && steady_paths
 }
 wait_for restored
 assignments | jq -e --argjson old "$fixed" '(. - $old) | length == 1' >/dev/null
-docker exec nektar-client touch /tmp/stop
+docker exec "$client" touch /tmp/stop
 wait "$client_pid"
 trap - EXIT
 kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"nodeSelector":{"matchExpressions":null}}}}'
@@ -192,7 +189,7 @@ inventory | jq -e '
 ' >/dev/null
 assignments | jq -e --argjson fixed "$fixed" '($fixed - .) == []' >/dev/null
 test_local 10
-isolation 10
+isolation 10 routing_drift "$backends" "$vip"
 
 # Narrow the selector to two explicitly named gateways on one attachment.
 keep=$(echo "$fixed" | jq 'group_by(.spec.aws.connectAttachmentID) | max_by(length) | [.[0:2][].spec.nodeRef.name]')
@@ -211,14 +208,14 @@ wait_for local_paths 2
 backends=$(kubectl get pods -l app=local -o json | jq -r --argjson nodes "$keep" '
     .items[] | select(.spec.nodeName | IN($nodes[])) | .metadata.name')
 kubectl label pod $backends receive- >/dev/null
-wait_for withdrawn
+wait_for prefixes
 wait_for coverage 0 4
 kubectl wait --for=jsonpath='{.status.services[?(@.name=="echo")].reason}'=NoEligibleGateway nektargateway/lab --timeout=45s
 expect_empty kubectl get ciliumbgpadvertisement -o name
 kubectl label pod $backends receive=yes >/dev/null
 wait_for local_paths 2
 kubectl delete nektargateway lab --timeout=90s
-wait_for withdrawn
+wait_for prefixes
 stop_bgp
 clean_hosts
 expect_empty kubectl get nektaraddressleases,nektartunnels -o name

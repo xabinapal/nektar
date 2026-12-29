@@ -13,25 +13,38 @@ import (
 
 var ErrExhausted = errors.New("no free Connect /29 in the gateway pool")
 
-// Next chooses a candidate from one fresh TGW inventory. A successful
-// Kubernetes Create, not this calculation, reserves the network. On any
-// conflict the caller must read both inventories again.
-func Next(cluster, pool string, holder api.AddressLeaseSpec, leases []api.NektarAddressLease, peers []string) (*api.NektarAddressLease, error) {
+// HostConflict identifies a tentative holder that cannot use a remaining
+// slot because it is already reserved on that host by a different TGW.
+type HostConflict struct{ Node api.NodeReference }
+
+func (e *HostConflict) Error() string { return fmt.Sprintf("%s on %s", ErrExhausted, e.Node.Name) }
+func (e *HostConflict) Unwrap() error { return ErrExhausted }
+
+// Next finds a complete assignment for the requested nodes on one TGW.
+// Only the first choice is returned for creation. Replan on the next pass.
+func Next(cluster, pool string, holders []api.AddressLeaseSpec, leases []api.NektarAddressLease, peers []string) (*api.NektarAddressLease, error) {
 	p, err := netip.ParsePrefix(pool)
-	if err != nil || p != p.Masked() || !p.Addr().Is4() || !p.Addr().IsLinkLocalUnicast() || p.Bits() < 16 || p.Bits() > 28 || holder.Scope == "" {
+	if err != nil || p != p.Masked() || !p.Addr().Is4() || !p.Addr().IsLinkLocalUnicast() || p.Bits() < 16 || p.Bits() > 28 || len(holders) == 0 || holders[0].Scope == "" {
 		return nil, fmt.Errorf("invalid Connect scope or pool %q", pool)
 	}
+	holder := holders[0]
 	used := make(map[string]bool)
-	for _, l := range leases {
-		if l.Spec.Scope == holder.Scope {
-			used[l.Spec.InsideCIDR] = true
-			if l.Spec.GatewayRef == holder.GatewayRef && l.Spec.NodeRef == holder.NodeRef {
+	local := make(map[api.NodeReference]map[string]bool)
+	for i := range leases {
+		s := &leases[i].Spec
+		if s.Scope == holder.Scope {
+			used[s.InsideCIDR] = true
+			if s.GatewayRef == holder.GatewayRef && s.NodeRef == holder.NodeRef {
 				return nil, fmt.Errorf("node already holds a reservation for this gateway")
 			}
 		}
+		if local[s.NodeRef] == nil {
+			local[s.NodeRef] = make(map[string]bool)
+		}
+		local[s.NodeRef][s.InsideCIDR] = true
 	}
-	for _, s := range peers {
-		prefix, err := netip.ParsePrefix(s)
+	for _, raw := range peers {
+		prefix, err := netip.ParsePrefix(raw)
 		if err != nil {
 			return nil, err
 		}
@@ -39,30 +52,59 @@ func Next(cluster, pool string, holder api.AddressLeaseSpec, leases []api.Nektar
 			continue
 		}
 		if prefix.Bits() != 29 || prefix != prefix.Masked() {
-			return nil, fmt.Errorf("unexpected peer subnet %q", s)
+			return nil, fmt.Errorf("unexpected peer subnet %q", raw)
 		}
-		used[s] = true
+		used[raw] = true
 	}
 
-	// Spread independent clusters across the pool. Probe every /29 once,
-	// wrapping at the end so a collision never strands free space.
-	seed := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%s/%d", cluster, holder.GatewayRef.UID, holder.NodeRef.UID, holder.AssignmentGeneration)))
+	// Preserve each node's deterministic start and wrap through every slot.
 	size := uint16(1) << (29 - p.Bits())
-	start := binary.BigEndian.Uint16(seed[:2]) % size
-	for offset := range size {
-		octets := p.Addr().As4()
-		binary.BigEndian.PutUint16(octets[2:], binary.BigEndian.Uint16(octets[2:])+8*((start+offset)%size))
-		ip := netip.AddrFrom4(octets)
-		cidr := netip.PrefixFrom(ip, 29).String()
-		// Skip AWS exclusions, including the metadata subnet.
-		reserved := (octets[2] <= 5 && octets[3] == 0) || (octets[2] == 169 && octets[3] == 248)
-		if !reserved && !used[cidr] {
-			holder.InsideCIDR = cidr
-			lease := &api.NektarAddressLease{Spec: holder}
-			key := sha256.Sum256([]byte(holder.Scope + "/" + cidr))
-			lease.Name = fmt.Sprintf("inside-%x", key[:16])
-			return lease, nil
+	start := make([]uint16, len(holders))
+	for i, h := range holders {
+		seed := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%s/%d", cluster, h.GatewayRef.UID, h.NodeRef.UID, h.AssignmentGeneration)))
+		start[i] = binary.BigEndian.Uint16(seed[:2]) % size
+	}
+	// A constrained node can displace an earlier tentative choice if that
+	// node can move elsewhere. Existing leases and cloud peers never move.
+	chosen := make([]string, len(holders))
+	owner := make(map[string]int)
+	var constrained bool
+	var assign func(int, map[string]bool) bool
+	assign = func(i int, seen map[string]bool) bool {
+		for offset := range size {
+			octets := p.Addr().As4()
+			binary.BigEndian.PutUint16(octets[2:], binary.BigEndian.Uint16(octets[2:])+8*((start[i]+offset)%size))
+			if octets[2] <= 5 && octets[3] == 0 || octets[2] == 169 && octets[3] == 248 {
+				continue
+			}
+			cidr := netip.PrefixFrom(netip.AddrFrom4(octets), 29).String()
+			if seen[cidr] || used[cidr] {
+				continue
+			}
+			if local[holders[i].NodeRef][cidr] {
+				constrained = true
+				continue
+			}
+			seen[cidr] = true
+			if other, taken := owner[cidr]; !taken || assign(other, seen) {
+				owner[cidr], chosen[i] = i, cidr
+				return true
+			}
+		}
+		return false
+	}
+	for i := range holders {
+		constrained = false
+		if !assign(i, make(map[string]bool)) {
+			if constrained {
+				return nil, &HostConflict{Node: holders[i].NodeRef}
+			}
+			return nil, ErrExhausted
 		}
 	}
-	return nil, ErrExhausted
+	holder.InsideCIDR = chosen[0]
+	lease := &api.NektarAddressLease{Spec: holder}
+	key := sha256.Sum256([]byte(holder.Scope + "/" + holder.InsideCIDR))
+	lease.Name = fmt.Sprintf("inside-%x", key[:16])
+	return lease, nil
 }

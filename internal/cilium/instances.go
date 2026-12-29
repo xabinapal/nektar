@@ -4,12 +4,14 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
@@ -18,10 +20,11 @@ import (
 const (
 	clusterLabel = "nektar.dvzr.io/cluster-uid"
 	nodeLabel    = "nektar.dvzr.io/node-uid"
-	maxInstances = 16
+	// MaxInstances is Cilium's per-node BGP instance limit.
+	MaxInstances = 16
 )
 
-func nodeName(l *api.NektarAddressLease) string { return "nektar-node-" + string(l.Spec.NodeRef.UID) }
+func nodeName(id types.UID) string { return "nektar-node-" + string(id) }
 
 func instanceSpec(l *api.NektarAddressLease, t *api.NektarTunnel) object {
 	var peers []any
@@ -45,12 +48,19 @@ type membership struct {
 	config    *unstructured.Unstructured
 	instances []any
 	owners    []metav1.OwnerReference
+	ambiguous bool
 }
 
-func (r Client) members(ctx context.Context, l *api.NektarAddressLease) (*membership, error) {
-	u := resource(clusterConfig, nodeName(l))
+// A drifted peer must not take another lease's address. Existing members
+// can still be repaired or removed while new membership is blocked.
+func (m *membership) canJoin() bool {
+	return !m.ambiguous && len(m.instances) < MaxInstances
+}
+
+func (r Client) members(ctx context.Context, node api.NodeReference) (*membership, error) {
+	u := resource(clusterConfig, nodeName(node.UID))
 	err := r.Reader.Get(ctx, client.ObjectKeyFromObject(u), u)
-	labels := map[string]string{clusterLabel: string(r.ClusterUID), nodeLabel: string(l.Spec.NodeRef.UID)}
+	labels := map[string]string{clusterLabel: string(r.ClusterUID), nodeLabel: string(node.UID)}
 	if err != nil {
 		if client.IgnoreNotFound(err) != nil {
 			return nil, err
@@ -71,15 +81,17 @@ func (r Client) members(ctx context.Context, l *api.NektarAddressLease) (*member
 	if err != nil || len(instances) == 0 || len(instances) != len(owners) {
 		return nil, ErrConflict
 	}
-	names := make(map[string]bool, len(instances))
+	names := make(map[string]object, len(instances))
 	for _, raw := range instances {
 		m, _ := raw.(object)
 		name, _ := m["name"].(string)
-		if name == "" || names[name] {
+		if name == "" || names[name] != nil {
 			return nil, ErrConflict
 		}
-		names[name] = true
+		names[name] = m
 	}
+	result := &membership{config: u, instances: instances, owners: owners}
+	addresses := make(map[netip.Addr]bool)
 	for _, ref := range owners {
 		var owner api.NektarAddressLease
 		if err := r.Reader.Get(ctx, client.ObjectKey{Name: ref.Name}, &owner); err != nil {
@@ -88,12 +100,27 @@ func (r Client) members(ctx context.Context, l *api.NektarAddressLease) (*member
 			}
 			return nil, err
 		}
-		if ref != memberRef(&owner) || owner.Spec.NodeRef != l.Spec.NodeRef || !names[bgpName(&owner)] {
+		member := names[bgpName(&owner)]
+		if ref != memberRef(&owner) || owner.Spec.NodeRef != node || member == nil {
 			return nil, ErrConflict
 		}
 		delete(names, bgpName(&owner))
+		inside, err := netip.ParsePrefix(owner.Spec.InsideCIDR)
+		peers, _ := member["peers"].([]any)
+		if err != nil || len(peers) != 2 {
+			result.ambiguous = true
+		}
+		for _, raw := range peers {
+			peer, _ := raw.(object)
+			address, _ := peer["peerAddress"].(string)
+			ip, err := netip.ParseAddr(address)
+			if err != nil || !inside.Contains(ip) || addresses[ip] {
+				result.ambiguous = true
+			}
+			addresses[ip] = true
+		}
 	}
-	return &membership{u, instances, owners}, nil
+	return result, nil
 }
 
 // Add or remove just one lease. The read version guards the full change,
@@ -119,7 +146,7 @@ func (r Client) change(ctx context.Context, m *membership, l *api.NektarAddressL
 		}
 		switch {
 		case index < 0:
-			if len(m.instances) >= maxInstances {
+			if !m.canJoin() {
 				return ErrConflict
 			}
 			m.instances = append(m.instances, desired)

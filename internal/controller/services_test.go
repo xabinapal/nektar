@@ -31,7 +31,7 @@ func TestServicePlacement(t *testing.T) {
 	}
 	plan := func(rows ...services.Resolved) {
 		t.Helper()
-		if _, err := selectNodes(&g, nodes, owned, nil, rows); err != nil {
+		if _, err := place(&g, nodes, owned, nil, rows); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -123,7 +123,7 @@ func BenchmarkLocalPlacement(b *testing.B) {
 					b.Fatal(err)
 				}
 				services.Endpoints(rows, endpoints)
-				if _, err := selectNodes(&g, nodes, nil, nil, rows); err != nil {
+				if _, err := place(&g, nodes, nil, nil, rows); err != nil {
 					b.Fatal(err)
 				}
 			}

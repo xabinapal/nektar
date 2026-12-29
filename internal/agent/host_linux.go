@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -29,7 +30,8 @@ func apply(s api.TunnelSpec) (api.TunnelStatus, error) {
 	var gre *netlink.Gretun
 	for _, link := range links {
 		tunnel, ok := link.(*netlink.Gretun)
-		match := ok && tunnel.Local.Equal(local) && tunnel.Remote.Equal(remote) && tunnel.IKey == 0 && tunnel.OKey == 0
+		match := ok && tunnel.Local.Equal(local) && tunnel.Remote.Equal(remote) &&
+			tunnel.IKey == 0 && tunnel.OKey == 0 && (tunnel.IFlags|tunnel.OFlags)&nl.GRE_KEY == 0
 		if link.Attrs().Name != name && link.Attrs().Alias != alias && !match {
 			continue
 		}
@@ -55,12 +57,27 @@ func apply(s api.TunnelSpec) (api.TunnelStatus, error) {
 	if s.DesiredState != "Present" {
 		return empty, fmt.Errorf("unknown desired state")
 	}
-	underlay, err := netlink.RouteGet(remote)
+	preferred, err := netlink.RouteGet(remote)
 	if err != nil {
 		return empty, err
 	}
-	if len(underlay) != 1 || !underlay[0].Src.Equal(local) || (gre != nil && underlay[0].LinkIndex == gre.Index) {
+	underlay, err := netlink.RouteGetWithOptions(remote, &netlink.RouteGetOptions{SrcAddr: local})
+	if err != nil {
+		return empty, err
+	}
+	localPath, err := netlink.RouteGet(local)
+	if err != nil {
+		return empty, err
+	}
+	if len(preferred) != 1 || !preferred[0].Src.Equal(local) || len(underlay) != 1 || len(localPath) != 1 {
 		return empty, fmt.Errorf("unexpected GRE underlay route")
+	}
+	// Neither outer endpoint may resolve over this or another managed tunnel.
+	for _, link := range links {
+		if sibling, ok := link.(*netlink.Gretun); ok && strings.HasPrefix(sibling.Alias, "nektar:") &&
+			(preferred[0].LinkIndex == sibling.Index || underlay[0].LinkIndex == sibling.Index || localPath[0].LinkIndex == sibling.Index) {
+			return empty, errConflict
+		}
 	}
 	dev, err := netlink.LinkByIndex(underlay[0].LinkIndex)
 	if err != nil {

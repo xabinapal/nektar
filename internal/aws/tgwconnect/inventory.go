@@ -3,8 +3,11 @@ package tgwconnect
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
+	"path"
 	"slices"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -19,7 +22,9 @@ type Inventory struct {
 	Scope       string
 	Cluster     string
 	ASN         int64
-	owner, vpc  string
+	VPCID       string
+	owner       string
+	subnets     []string
 	cidrs       []netip.Prefix
 	attachments []types.TransitGatewayConnect
 	peers       []types.TransitGatewayConnectPeer
@@ -39,17 +44,20 @@ func (c *Client) Inspect(ctx context.Context, g *api.NektarGateway) (*Inventory,
 		return nil, fmt.Errorf("missing transit gateway or VPC transport")
 	}
 	t, v := gateways.TransitGateways[0], transports.TransitGatewayVpcAttachments[0]
-	inv := &Inventory{Cluster: c.cluster, owner: aws.ToString(t.OwnerId), vpc: aws.ToString(v.VpcId)}
+	inv := &Inventory{Cluster: c.cluster, owner: aws.ToString(t.OwnerId), VPCID: aws.ToString(v.VpcId), subnets: v.SubnetIds}
 	if t.State != "available" || v.State != "available" || t.Options == nil ||
 		aws.ToString(t.TransitGatewayId) != spec.TransitGatewayID || aws.ToString(v.TransitGatewayId) != spec.TransitGatewayID ||
-		aws.ToString(v.TransitGatewayAttachmentId) != spec.TransportAttachmentID || inv.owner == "" || inv.vpc == "" || aws.ToString(v.VpcOwnerId) != inv.owner {
+		aws.ToString(v.TransitGatewayAttachmentId) != spec.TransportAttachmentID || inv.owner == "" || inv.VPCID == "" || aws.ToString(v.VpcOwnerId) != inv.owner {
 		return nil, fmt.Errorf("expected an available same-account VPC attachment on the specified gateway")
 	}
 	inv.Scope = inv.owner + "/" + c.region + "/" + spec.TransitGatewayID
 	inv.ASN = aws.ToInt64(t.Options.AmazonSideAsn)
 	for _, block := range t.Options.TransitGatewayCidrBlocks {
 		p, err := netip.ParsePrefix(block)
-		if err == nil && p.Addr().Is4() {
+		if err != nil || p != p.Masked() {
+			return nil, ErrConflict
+		}
+		if p.Addr().Is4() {
 			inv.cidrs = append(inv.cidrs, p)
 		}
 	}
@@ -87,36 +95,88 @@ func (c *Client) Inspect(ctx context.Context, g *api.NektarGateway) (*Inventory,
 	return inv, nil
 }
 
-// VerifyNodes checks primary addresses in batches instead of making an
-// EC2 call per node on each reconciliation.
-func (c *Client) VerifyNodes(ctx context.Context, inv *Inventory, addresses []string) error {
-	for group := range slices.Chunk(addresses, 100) {
-		want := make(map[string]bool)
-		for _, address := range group {
-			want[address] = true
+// OuterCIDRs is the sorted IPv4 underlay recorded with each reservation.
+func (i *Inventory) OuterCIDRs() api.IPv4Networks {
+	blocks := make(api.IPv4Networks, len(i.cidrs))
+	for j, p := range i.cidrs {
+		blocks[j] = p.String()
+	}
+	slices.Sort(blocks)
+	return blocks
+}
+
+// An unknown interface cannot justify replacing a working assignment.
+type Transport uint8
+
+const (
+	Unverified Transport = iota
+	OutsideTransport
+	Covered
+)
+
+// VerifyNodes distinguishes a verified primary outside the served zones
+// from missing or incomplete interface evidence.
+func (c *Client) VerifyNodes(ctx context.Context, inv *Inventory, providers map[string]string) (map[string]Transport, error) {
+	if len(inv.subnets) == 0 {
+		return nil, fmt.Errorf("no VPC transport subnets")
+	}
+	subnets, err := c.ec2.DescribeSubnets(ctx, &ec2.DescribeSubnetsInput{SubnetIds: inv.subnets})
+	if err != nil {
+		return nil, err
+	}
+	zones := make(map[string]bool)
+	remaining := make(map[string]bool)
+	for _, id := range inv.subnets {
+		remaining[id] = true
+	}
+	for _, subnet := range subnets.Subnets {
+		id, zone := aws.ToString(subnet.SubnetId), aws.ToString(subnet.AvailabilityZone)
+		if !remaining[id] || zone == "" || aws.ToString(subnet.VpcId) != inv.VPCID || aws.ToString(subnet.OwnerId) != inv.owner || subnet.State != "available" {
+			return nil, ErrConflict
 		}
+		zones[zone] = true
+		delete(remaining, id)
+	}
+	if len(remaining) != 0 {
+		return nil, fmt.Errorf("missing VPC transport subnets")
+	}
+	verified := make(map[string]Transport)
+	for group := range slices.Chunk(slices.Sorted(maps.Keys(providers)), 100) {
 		pages := ec2.NewDescribeNetworkInterfacesPaginator(c.ec2, &ec2.DescribeNetworkInterfacesInput{Filters: []types.Filter{
-			{Name: aws.String("vpc-id"), Values: []string{inv.vpc}},
+			{Name: aws.String("vpc-id"), Values: []string{inv.VPCID}},
 			{Name: aws.String("private-ip-address"), Values: group},
 		}})
 		for pages.HasMorePages() {
 			page, err := pages.NextPage(ctx)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			for _, eni := range page.NetworkInterfaces {
 				ip := aws.ToString(eni.PrivateIpAddress)
-				if !want[ip] || eni.Status != "in-use" || aws.ToString(eni.VpcId) != inv.vpc || aws.ToString(eni.OwnerId) != inv.owner {
-					return fmt.Errorf("unexpected VPC interface for %s", ip)
+				if _, seen := verified[ip]; seen || !slices.Contains(group, ip) || aws.ToString(eni.VpcId) != inv.VPCID || aws.ToString(eni.OwnerId) != inv.owner {
+					return nil, ErrConflict
 				}
-				delete(want, ip)
+				a, zone := eni.Attachment, aws.ToString(eni.AvailabilityZone)
+				verified[ip] = Unverified
+				if eni.Status == "in-use" && zone != "" && a != nil && a.Status == "attached" &&
+					a.DeviceIndex != nil && *a.DeviceIndex == 0 && aws.ToString(a.InstanceId) != "" {
+					// Kubeadm can leave providerID empty. On AWS the last
+					// component identifies the instance even across overlapping VPCs.
+					if provider, ok := strings.CutPrefix(providers[ip], "aws://"); ok {
+						if id := path.Base(provider); strings.HasPrefix(id, "i-") && id != *a.InstanceId {
+							continue
+						}
+					}
+					if zones[zone] {
+						verified[ip] = Covered
+					} else {
+						verified[ip] = OutsideTransport
+					}
+				}
 			}
 		}
-		if len(want) != 0 {
-			return fmt.Errorf("missing primary VPC interface for selected nodes")
-		}
 	}
-	return nil
+	return verified, nil
 }
 
 // Reserve the possible outer addresses before creating an attachment or peer.
@@ -150,6 +210,21 @@ func (i *Inventory) Networks() ([]string, error) {
 		blocks = append(blocks, p.ConnectPeerConfiguration.InsideCidrBlocks...)
 	}
 	return blocks, nil
+}
+
+// ApplianceInUse covers every attachment on this TGW. Only the exact
+// peer recovered from this inventory can exempt its own address.
+func (i *Inventory) ApplianceInUse(address string, current *Peer) bool {
+	for n := range i.peers {
+		p := &i.peers[n]
+		if p.State == "deleted" || current != nil && current.raw == p {
+			continue
+		}
+		if cfg := p.ConnectPeerConfiguration; cfg != nil && aws.ToString(cfg.PeerAddress) == address {
+			return true
+		}
+	}
+	return false
 }
 
 func (i *Inventory) Count(id string) int {

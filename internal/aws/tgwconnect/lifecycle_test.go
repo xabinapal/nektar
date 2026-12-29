@@ -134,9 +134,21 @@ func TestPeerRecoveryRequiresFullIdentity(t *testing.T) {
 	}
 	checkTags(t, p.Tags, "uid", "assignment", "lease")
 	i := Inventory{ASN: 64512, cidrs: []netip.Prefix{netip.MustParsePrefix("10.1.0.0/24")}, peers: []types.TransitGatewayConnectPeer{p}}
-	if match, err := c.Peer(&i, g, l); err != nil || match == nil {
+	match, err := c.Peer(&i, g, l)
+	if err != nil || match == nil || !i.ApplianceInUse("10.0.0.1", nil) || i.ApplianceInUse("10.0.0.1", match) {
 		t.Fatalf("could not recover peer: %v", err)
 	}
+	foreign := types.TransitGatewayConnectPeer{TransitGatewayAttachmentId: aws.String("other"), State: "available", ConnectPeerConfiguration: &types.TransitGatewayConnectPeerConfiguration{PeerAddress: aws.String("10.0.0.1"), InsideCidrBlocks: []string{"169.254.100.8/29"}}}
+	i.peers = append(i.peers, foreign)
+	match, err = c.Peer(&i, g, l)
+	if err != nil || !i.ApplianceInUse("10.0.0.1", match) {
+		t.Fatal("missed foreign appliance", err)
+	}
+	i.peers[1].State = "deleted"
+	if i.ApplianceInUse("10.0.0.1", match) {
+		t.Fatal("held deleted appliance")
+	}
+	i.peers = i.peers[:1]
 	conflict := func() {
 		t.Helper()
 		if _, err := c.Peer(&i, g, l); !errors.Is(err, ErrConflict) {

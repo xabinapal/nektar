@@ -25,6 +25,11 @@ examples() {
     metrics=$(kubectl -n monitoring get service metrics -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
 }
 
+delete_examples() {
+    kubectl delete ciliumloadbalancerippool examples
+    kubectl delete namespace payments orders partner-apps monitoring platform other
+}
+
 example() (
     ns=$1 name=$2 type=$3
     shift 3
@@ -50,17 +55,6 @@ select_services() {
         '[{op:"add",path:"/spec/services",value:$spec}]')"
 }
 
-# Compare all received prefixes before the kernel export filter.
-prefixes() (
-    routes=$(router birdc show route) || return 1
-    actual=$(echo "$routes" | awk '/^[0-9]+\./ {print $1}' | sort)
-    expected=$(for ip do echo "$ip/32"; done | sort)
-    [ "$actual" = "$expected" ] || return 1
-    count=$(router birdc show route count) || return 1
-    echo "$count" | grep -q "^$(($# * ${paths:-4})) of $(($# * ${paths:-4})) routes for $# networks " || return 1
-    for vip do ecmp || return 1; done
-)
-
 local_route() {
     inside=$(kubectl get nektartunnels --field-selector "spec.nodeRef.name=$1" -o json |
         jq -er '.items | select(length==1) | .[0].spec.gre.localAddress') || return 1
@@ -73,8 +67,8 @@ local_route() {
 # Both the live rules and their saved admissions must narrow on that pass.
 revoke_unread() (
     rules=$(kubectl get clusterrole nektar-controller -o json | jq -c '{rules}')
-    trap 'kubectl patch clusterrole nektar-controller --type=merge -p "$rules"; router birdc enable peer1_3' EXIT
-    router birdc disable peer1_3
+    trap 'kubectl patch clusterrole nektar-controller --type=merge -p "$rules"; router birdc enable "$peer_two"' EXIT
+    router birdc disable "$peer_two"
     wait_for sessions 3
     kubectl patch clusterrole nektar-controller --type=merge -p "$(echo "$rules" |
         jq '.rules[].resources -= ["services"]')"
@@ -94,7 +88,7 @@ revoke_unread() (
 )
 
 publication() (
-    start_simulator "$(echo "$fixture" | jq -c '.LoseResponses=false')"
+    start_simulator "$(echo "$fixture" | jq -c '.Gateways[0].LoseResponses=false')"
     vip=$(kubectl get service echo-cluster -o jsonpath='{.spec.clusterIP}')
     first=$(kubectl get pod echo -o jsonpath='{.spec.nodeName}')
     second=$(kubectl get nodes -o json | jq -r --arg first "$first" '
@@ -164,7 +158,6 @@ publication() (
     stop_bgp
     clean_hosts
     system delete pod/connect service/connect
-    kubectl delete ciliumloadbalancerippool examples
-    kubectl delete namespace payments orders partner-apps monitoring platform other
+    delete_examples
     echo "Verified qualified publication, local endpoints, withdrawal and per-kind access"
 )

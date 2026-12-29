@@ -11,7 +11,7 @@ import (
 
 func TestAttachmentRouting(t *testing.T) {
 	id := "tgw-attach-00000000000000001"
-	server := httptest.NewServer(&serverState{Attachments: []attachment{{ID: id, State: "available", Association: tables[0], Propagation: []string{tables[0]}}}})
+	server := httptest.NewServer(&serverState{fixture: testFixture(), Attachments: []attachment{{Gateway: gatewayID, ID: id, State: "available", Association: tables[0], Propagation: []string{tables[0]}}}})
 	defer server.Close()
 	c := ec2.New(ec2.Options{BaseEndpoint: aws.String(server.URL), Region: "eu-west-1", Credentials: aws.AnonymousCredentials{}, Retryer: aws.NopRetryer{}})
 	ctx := t.Context()

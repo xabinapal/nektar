@@ -65,6 +65,7 @@ class IdentityTest(unittest.TestCase):
                 prefix = f"arn:aws:ec2:eu-west-1:{ACCOUNT}:transit-gateway-"
                 resources = [prefix + k + "/*" for k in ("attachment", "connect-peer")]
                 tables = [prefix + "route-table/" + k for k in ("rtb-a", "rtb-b")]
+                self.assertIn("ec2:DescribeSubnets", json.loads(policy)["Statement"][0]["Action"])
                 mutations = [
                     s
                     for s in json.loads(policy)["Statement"]

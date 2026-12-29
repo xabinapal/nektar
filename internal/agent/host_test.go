@@ -30,11 +30,11 @@ func TestObservationRefresh(t *testing.T) {
 
 func TestNetworkScope(t *testing.T) {
 	spec := api.TunnelSpec{AWS: api.TunnelAWS{ApplianceOuterAddress: "10.0.0.1", TransitGatewayOuterAddress: "10.0.1.1"},
-		GRE: api.TunnelGRE{LocalAddress: "169.254.100.1", InsideCIDR: "169.254.100.0/29"}, ReturnCIDRs: api.ReturnCIDRs{"203.0.113.0/24"}}
+		GRE: api.TunnelGRE{LocalAddress: "169.254.100.1", InsideCIDR: "169.254.100.0/29"}, ReturnCIDRs: api.IPv4Networks{"203.0.113.0/24"}}
 	if _, err := networks(spec); err != nil {
 		t.Fatal(err)
 	}
-	for _, routes := range []api.ReturnCIDRs{nil, {"0.0.0.0/0"}, {"169.254.100.0/29"}, {"10.0.1.0/24"}, {"10.0.0.0/24"}, {"203.0.113.0/24", "203.0.113.1/32"}} {
+	for _, routes := range []api.IPv4Networks{nil, {"0.0.0.0/0"}, {"169.254.100.0/29"}, {"10.0.1.0/24"}, {"10.0.0.0/24"}, {"203.0.113.0/24", "203.0.113.1/32"}} {
 		spec.ReturnCIDRs = routes
 		if _, err := networks(spec); err == nil {
 			t.Fatalf("permitted unsafe return network %v", routes)

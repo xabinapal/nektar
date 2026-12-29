@@ -11,6 +11,17 @@ import time
 vip, mode = sys.argv[1:3]
 single_client = sys.argv[3:] == ["--single-client"]
 target = (vip, 8080)
+isolation = mode == "isolation"
+if isolation:
+    client_net = sys.argv[3]
+    backends = sys.argv[4].encode().splitlines()
+    mode, count = "check", 1
+    timeout = 2
+else:
+    client_net = "203.0.113"
+    backends = [b"echo"]
+    count = 32 if single_client else 10
+    timeout = 1
 
 
 def echo(size, until=None):
@@ -67,8 +78,14 @@ def denied(kind, address):
         raise AssertionError((address, kind, "reachable"))
 
 
+if single_client and mode == "denied":
+    for protocol in ("tcp", "udp"):
+        denied(protocol, ("0.0.0.0", 0))
+    sys.exit(0)
+
+
 def monitor(kind, source):
-    address = ("0.0.0.0" if single_client else f"203.0.113.{source}", 0)
+    address = ("0.0.0.0" if single_client else f"{client_net}.{source}", 0)
     if source < 13:
         attempts = 0
         while mode == "check" or not os.path.exists("/tmp/stop"):
@@ -80,16 +97,15 @@ def monitor(kind, source):
         print(f"{kind} via {source}: {attempts} denied probes", flush=True)
         return attempts > 0
 
-    conn = http.client.HTTPConnection(*target, timeout=1, source_address=address)
+    conn = http.client.HTTPConnection(*target, timeout=timeout, source_address=address)
     ok = failed = connects = consecutive = 0
     last = time.monotonic()
     longest = 0
-    count = 32 if single_client else 10
     while (ok < count if mode == "check" else not os.path.exists("/tmp/stop")):
         try:
             if kind == "udp":
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                    sock.settimeout(1)
+                    sock.settimeout(timeout)
                     sock.bind(address)
                     sock.connect(target)
                     sock.send(b"hostname")
@@ -104,9 +120,9 @@ def monitor(kind, source):
                         consecutive = 0
                 conn.request("GET", "/hostname")
                 data = conn.getresponse().read()
-            if data.strip() != b"echo":
+            if data.strip() not in backends:
                 raise AssertionError((source, kind, data))
-            if single_client and mode == "recover" and ok == 0:
+            if single_client and mode in ("steady", "recover") and ok == 0:
                 with open("/tmp/nektar-ready-" + kind, "w"):
                     pass
             ok += 1
@@ -137,6 +153,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
     jobs = [pool.submit(monitor, kind, source)
             for source in sources
             for kind in ("tcp", "udp")]
-    jobs.append(pool.submit(monitor, "persistent", 14))
+    if not isolation:
+        jobs.append(pool.submit(monitor, "persistent", 14))
     if not all(job.result() for job in jobs):
         sys.exit("Traffic did not meet the recovery criteria")
