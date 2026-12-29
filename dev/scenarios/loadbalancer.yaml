@@ -1,0 +1,30 @@
+apiVersion: cilium.io/v2
+kind: CiliumLoadBalancerIPPool
+metadata:
+  name: echo
+spec:
+  blocks:
+    - cidr: 198.51.100.10/32
+  serviceSelector:
+    matchLabels:
+      app: echo
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo
+  labels:
+    app: echo
+    expose: nektar
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Cluster
+  allocateLoadBalancerNodePorts: false
+  selector:
+    app: echo
+  ports:
+    - name: http
+      port: 8080
+    - name: udp
+      port: 8080
+      protocol: UDP

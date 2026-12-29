@@ -26,7 +26,7 @@ type Inventory struct {
 }
 
 func (c *Client) Inspect(ctx context.Context, g *api.NektarGateway) (*Inventory, error) {
-	spec := g.Spec.AWS
+	spec := g.Spec.AWS.TransitGatewayConnect
 	gateways, err := c.ec2.DescribeTransitGateways(ctx, &ec2.DescribeTransitGatewaysInput{TransitGatewayIds: []string{spec.TransitGatewayID}})
 	if err != nil {
 		return nil, err
@@ -122,7 +122,7 @@ func (c *Client) VerifyNodes(ctx context.Context, inv *Inventory, addresses []st
 // Reserve the possible outer addresses before creating an attachment or peer.
 func (i *Inventory) CheckRoutes(spec api.GatewaySpec, nodes []string) error {
 	excluded := slices.Clone(i.cidrs)
-	pool, err := netip.ParsePrefix(spec.AWS.InsidePool)
+	pool, err := netip.ParsePrefix(spec.AWS.TransitGatewayConnect.InsidePool)
 	if err != nil {
 		return err
 	}

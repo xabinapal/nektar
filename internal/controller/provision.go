@@ -10,7 +10,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -19,6 +18,8 @@ import (
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 	"github.com/dvzrio/nektar/internal/allocator"
 	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
+	"github.com/dvzrio/nektar/internal/cilium"
+	"github.com/dvzrio/nektar/internal/services"
 )
 
 const peersPerAttachment = 4
@@ -30,48 +31,46 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	if err := r.reader.List(ctx, &leases); err != nil {
 		return err
 	}
-	owned := make(map[types.UID]*api.NektarAddressLease)
+	var local []*api.NektarAddressLease
 	for i := range leases.Items {
 		l := &leases.Items[i]
 		if l.Spec.GatewayRef == gatewayRef(g) {
-			if owned[l.Spec.NodeRef.UID] != nil {
-				return tgwconnect.ErrConflict
-			}
-			owned[l.Spec.NodeRef.UID] = l
+			local = append(local, l)
 			g.Status.LastAssignmentGeneration = max(g.Status.LastAssignmentGeneration, l.Spec.AssignmentGeneration)
 		}
 	}
 	deleting := g.DeletionTimestamp != nil
-	if deleting && len(owned) == 0 && len(g.Status.Attachments) == 0 {
+	if deleting && len(local) == 0 && len(g.Status.Attachments) == 0 {
 		return nil
 	}
 	// Withdraw revoked permissions even if inventory, placement or expansion
 	// later fails. This pass never admits a new Service or a new path.
 	var list corev1.NodeList
-	var services []service
+	var hosts map[types.UID]path
+	var configs cilium.Selectors
+	var hostErr error
 	if !deleting {
-		if err := r.reader.List(ctx, &list, r.agentNodes); err != nil {
-			return err
-		}
-		if err := r.observeHosts(ctx, g, list.Items, owned); err != nil {
-			return err
-		}
-		var err error
-		services, err = r.services(ctx, g)
-		if errors.Is(err, errServiceSelector) {
-			// A persisted invalid selector grants no publication. A list
-			// failure below says nothing about the previous selection.
-			if revoke := r.restrict(ctx, g, list.Items, owned, nil); revoke != nil {
-				return revoke
-			}
-		}
-		if err != nil {
-			return err
-		}
+		nodeErr := r.reader.List(ctx, &list, r.agentNodes)
+		hosts, hostErr = r.observeHosts(ctx, g, list.Items, nodeErr, local)
 	}
-	if err := r.restrict(ctx, g, list.Items, owned, services); err != nil {
+	snapshot, readErr := r.services(ctx, g)
+	if err := r.restrict(ctx, g, local, hosts, snapshot, &configs); err != nil {
 		return err
 	}
+	if readErr != nil {
+		return readErr
+	}
+	if hostErr != nil {
+		return hostErr
+	}
+	owned := make(map[types.UID]*api.NektarAddressLease)
+	for _, l := range local {
+		if owned[l.Spec.NodeRef.UID] != nil {
+			return tgwconnect.ErrConflict
+		}
+		owned[l.Spec.NodeRef.UID] = l
+	}
+	rows := snapshot.rows
 
 	// A watch can wake the controller before its scheduled retry. Still
 	// process local revocations, but never let that wakeup bypass EC2 backoff.
@@ -86,16 +85,20 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	if err != nil {
 		return err
 	}
-	// Recover any ambiguous create before planning further changes.
+	// An unfinished attachment blocks topology changes. Other attachments
+	// still need fresh routing evidence and publication checks.
+	var hold error
 	counts := make(map[string]int)
 	for i, ref := range g.Status.Attachments {
 		a := found[ref.Token]
 		if ref.ID == "" {
 			if a == nil {
-				return errUncertain
+				hold = errUncertain
+			} else {
+				g.Status.Attachments[i].ID = a.ID
+				hold = errPending
 			}
-			g.Status.Attachments[i].ID = a.ID
-			return errPending
+			continue
 		}
 		counts[ref.ID] = 0
 	}
@@ -108,17 +111,45 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	}
 	// Finish a committed retirement even if demand has already returned.
 	for i, ref := range g.Status.Attachments {
-		if ref.Retiring {
+		if ref.Retiring && hold == nil {
 			if counts[ref.ID] != 0 {
 				return tgwconnect.ErrConflict
 			}
-			return r.removeAttachment(ctx, g, inv, found, i)
+			hold = r.removeAttachment(ctx, g, inv, found, i)
+			break
 		}
 	}
 
-	if !deleting {
-		if err := r.routing(ctx, g, found, owned); err != nil {
-			return err
+	if deleting {
+		if hold != nil {
+			return hold
+		}
+		for _, l := range owned {
+			return r.removeLease(ctx, g, inv, l)
+		}
+		return r.removeAttachment(ctx, g, inv, found, 0)
+	}
+
+	routed, hold := r.routing(ctx, g, found, owned, hold)
+	if hold != nil {
+		for id, l := range owned {
+			if !routed[l.Spec.ConnectAttachmentID] || l.Status.Draining || l.Status.ConnectPeerID == "" || l.Status.TransitGatewayOuterAddress == "" {
+				delete(owned, id)
+			}
+		}
+		if len(owned) == 0 {
+			return hold
+		}
+	} else {
+		// Finish one committed drain even after rollback. Never reuse
+		// the retiring node while refreshing the surviving paths.
+		for id, l := range owned {
+			if l.Status.Draining {
+				hold = r.removeLease(ctx, g, inv, l)
+				delete(owned, id)
+				list.Items = slices.DeleteFunc(list.Items, func(n corev1.Node) bool { return n.UID == id })
+				break
+			}
 		}
 	}
 
@@ -134,24 +165,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		}
 	}
 
-	if deleting {
-		for _, l := range owned {
-			return r.removeLease(ctx, g, inv, l)
-		}
-		return r.removeAttachment(ctx, g, inv, found, 0)
-	}
-	// Keep a committed drain moving, even after rollback. While blocked,
-	// refresh only verified survivors. Never reuse the retiring node.
-	var drain error
-	for id, l := range owned {
-		if l.Status.Draining {
-			drain = r.removeLease(ctx, g, inv, l)
-			delete(owned, id)
-			list.Items = slices.DeleteFunc(list.Items, func(n corev1.Node) bool { return n.UID == id })
-			break
-		}
-	}
-	if drain == nil {
+	if hold == nil {
 		for _, l := range owned {
 			if lost, err := r.lostNode(ctx, l); err != nil {
 				return err
@@ -165,14 +179,11 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		return fmt.Errorf("eBGP requires different ASNs")
 	}
 	occupied := occupiedNodes(list.Items, leases.Items, gatewayRef(g), inv.Scope)
-	nodes, blocked := selectNodes(g, list.Items, owned, occupied, services)
+	nodes, blocked := selectNodes(g, list.Items, owned, occupied, rows)
 	if waiting {
 		blocked = errUnavailable
 	}
-	if drain != nil {
-		blocked = drain
-	}
-	if blocked != nil {
+	if blocked != nil || hold != nil {
 		nodes = slices.DeleteFunc(nodes, func(n *corev1.Node) bool {
 			l := owned[n.UID]
 			return l == nil || l.Status.TransitGatewayOuterAddress == ""
@@ -189,36 +200,25 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		return err
 	}
 
-	retiring, need := nextStep(nodes, owned, services)
+	pending, err := r.refreshPeers(ctx, g, inv, nodes, owned, routed, rows, &configs)
+	if err != nil || hold != nil {
+		return errors.Join(hold, err)
+	}
+
+	retiring, need := nextStep(nodes, owned, rows)
 	free, target, err := r.balanceAttachments(ctx, g, inv, found, counts, need, blocked == nil)
 	if err != nil {
 		return err
 	}
 
-	// Reconcile existing reservations before asking for additional capacity.
-	var configs unstructured.UnstructuredList
-	var conflict error
 	var rejected string
-	for _, n := range nodes {
-		if l := owned[n.UID]; l != nil {
-			if l.DeletionTimestamp != nil || !controllerutil.ContainsFinalizer(l, finalizer) {
-				return tgwconnect.ErrConflict
-			}
-			if err = r.peer(ctx, g, inv, l, n, services, &configs); errors.Is(err, errBGPConflict) {
-				// One conflicting Cilium object must not prevent other
-				// assignments from refreshing their Service selection.
-				conflict, err = err, nil
-			} else if tgwconnect.Rejection(err) == "CapacityBlocked" && !l.Status.Creating && l.Status.ConnectPeerID == "" {
-				rejected = l.Spec.ConnectAttachmentID
-				break
-			} else if err != nil {
-				return err
-			}
+	if pending != nil {
+		l := owned[pending.UID]
+		err = r.peer(ctx, g, inv, l, pending, rows, &configs)
+		if tgwconnect.Rejection(err) != "CapacityBlocked" || l.Status.Creating || l.Status.ConnectPeerID != "" {
+			return err
 		}
-	}
-
-	if drain != nil {
-		return drain
+		rejected = l.Spec.ConnectAttachmentID
 	}
 	var next *api.NektarAddressLease
 	if blocked == nil && rejected == "" && need > 0 {
@@ -241,7 +241,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	}
 	if capacityBlocked {
 		if l := disruptiveCandidate(nodes, owned, rejected); l != nil {
-			if conflict == nil && approved(l, "allow-disruption") {
+			if approved(l, "allow-disruption") {
 				return r.removeLease(ctx, g, inv, l)
 			}
 			return fmt.Errorf("%w: no spare for %s (lease %s)", errDisruption, l.Spec.NodeRef.Name, l.Name)
@@ -251,8 +251,8 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		return err
 	}
 	if next == nil {
-		if conflict != nil || retiring == nil {
-			return conflict
+		if retiring == nil {
+			return nil
 		}
 		if err := r.replacementReady(ctx, g, nodes, owned); err != nil {
 			return err
@@ -266,6 +266,38 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	}
 	g.Status.LastAssignmentGeneration = next.Spec.AssignmentGeneration
 	return errPending
+}
+
+// Refresh every bound path before attempting a create. A failed observation
+// blocks topology changes, but only affects its own grants.
+func (r *reconciler) refreshPeers(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory,
+	nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, routed map[string]bool,
+	rows []services.Resolved, configs *cilium.Selectors,
+) (*corev1.Node, error) {
+	var pending *corev1.Node
+	var firstErr error
+	for _, n := range nodes {
+		l := owned[n.UID]
+		if l == nil || !routed[l.Spec.ConnectAttachmentID] {
+			continue
+		}
+		if l.DeletionTimestamp != nil || !controllerutil.ContainsFinalizer(l, finalizer) {
+			return nil, tgwconnect.ErrConflict
+		}
+		if l.Status.ConnectPeerID == "" || l.Status.TransitGatewayOuterAddress == "" {
+			if pending == nil {
+				pending = n
+			}
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := r.peer(ctx, g, inv, l, n, rows, configs); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return pending, firstErr
 }
 
 // Balance new peers without migrating established tunnels. Count reserved
@@ -322,7 +354,7 @@ func disruptiveCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAd
 // Keep one spare during replacement. If several Local Services are moving,
 // retire a peer only when its still eligible Services have a successor.
 // replacementReady checks the actual sessions and route counts before drain.
-func nextStep(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, services []service) (*api.NektarAddressLease, int) {
+func nextStep(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, rows []services.Resolved) (*api.NektarAddressLease, int) {
 	selected := make(map[types.UID]bool, len(nodes))
 	missing := 0
 	for _, n := range nodes {
@@ -336,15 +368,15 @@ func nextStep(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease,
 		return nil, missing
 	}
 	if growth < 0 && missing < len(nodes) {
-		if l := retirementCandidate(nodes, owned, services, selected, missing, ""); l != nil {
+		if l := retirementCandidate(nodes, owned, rows, selected, missing, ""); l != nil {
 			return l, 0
 		}
 	}
 	// A hash-first choice can consume the only spare without freeing a
 	// single incumbent. Prefer the first successor that unlocks a drain.
-	if missing > 1 && len(services) > 0 {
+	if missing > 1 && len(rows) > 0 {
 		for i, n := range nodes {
-			if owned[n.UID] == nil && retirementCandidate(nodes, owned, services, selected, missing-1, n.UID) != nil {
+			if owned[n.UID] == nil && retirementCandidate(nodes, owned, rows, selected, missing-1, n.UID) != nil {
 				nodes[0], nodes[i] = nodes[i], nodes[0]
 				break
 			}
@@ -355,16 +387,16 @@ func nextStep(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease,
 	return nil, max(1, growth)
 }
 
-func retirementCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, services []service, selected map[types.UID]bool, missing int, incoming types.UID) *api.NektarAddressLease {
+func retirementCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, rows []services.Resolved, selected map[types.UID]bool, missing int, incoming types.UID) *api.NektarAddressLease {
 	// Protect Local endpoints until at least one of their new nodes is assigned.
 	protected := make(map[string]bool)
-	for _, s := range services {
+	for _, s := range rows {
 		if missing == 0 || s.Policy != "Local" {
 			continue
 		}
 		waiting := false
 		for _, n := range nodes {
-			if s.eligible(n.Name) {
+			if s.Eligible(n.Name) {
 				waiting = owned[n.UID] == nil && n.UID != incoming
 				if !waiting {
 					break
@@ -372,7 +404,7 @@ func retirementCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAd
 			}
 		}
 		if waiting {
-			for name := range s.local {
+			for name := range s.Local {
 				protected[name] = true
 			}
 		}
@@ -397,7 +429,7 @@ func nextLease(g *api.NektarGateway, nodes []*corev1.Node, owned map[types.UID]*
 		if owned[n.UID] != nil {
 			continue
 		}
-		l, err := allocator.Next(inv.Cluster, g.Spec.AWS.InsidePool, api.AddressLeaseSpec{
+		l, err := allocator.Next(inv.Cluster, g.Spec.AWS.TransitGatewayConnect.InsidePool, api.AddressLeaseSpec{
 			Scope: inv.Scope, GatewayRef: gatewayRef(g), NodeRef: api.NodeReference{Name: n.Name, UID: n.UID},
 			AssignmentGeneration: g.Status.LastAssignmentGeneration + 1, LocalASN: g.Spec.BGP.LocalASN,
 			ApplianceOuterAddress: internalIP(n),
@@ -449,7 +481,7 @@ func (r *reconciler) recordPeer(ctx context.Context, l *api.NektarAddressLease, 
 	return errPending
 }
 
-func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory, l *api.NektarAddressLease, n *corev1.Node, services []service, configs *unstructured.UnstructuredList) error {
+func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory, l *api.NektarAddressLease, n *corev1.Node, rows []services.Resolved, configs *cilium.Selectors) error {
 	p, err := r.cloud.Peer(inv, g, l)
 	if err != nil {
 		return err
@@ -496,7 +528,7 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwcon
 		}
 		return fmt.Errorf("peer is %s", p.State)
 	}
-	spec, err := p.Assignment(g, n, l.Spec.AssignmentGeneration)
+	spec, err := p.Assignment(g, n, l.Spec)
 	if err != nil {
 		return err
 	}
@@ -530,5 +562,5 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwcon
 	if current(&t, "HostObserved") {
 		g.Status.Observed++
 	}
-	return r.publish(ctx, g, n, l, &t, services, configs)
+	return r.publish(ctx, g, n, l, &t, rows, configs)
 }

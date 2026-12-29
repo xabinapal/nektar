@@ -55,17 +55,13 @@ var ErrConflict = errors.New("conflicting Connect identity or ownership")
 
 func (c *Client) tags(g *api.NektarGateway, l *api.NektarAddressLease, token string) []types.Tag {
 	values := map[string]string{"managed": "true", "cluster-uid": c.cluster, "gateway-uid": string(g.UID)}
-	identity := g.Spec.AWS.TransitGatewayID + "/" + g.Spec.AWS.TransportAttachmentID + "/gre"
+	identity := g.Spec.AWS.TransitGatewayConnect.TransitGatewayID + "/" + g.Spec.AWS.TransitGatewayConnect.TransportAttachmentID + "/gre"
 	if l == nil {
 		values["attachment"] = token
 		identity += "/" + token
 	} else {
 		s := l.Spec
-		values["assignment"] = fmt.Sprintf("%s/%s/%s/%d", g.Namespace, g.Name, s.NodeRef.UID, s.AssignmentGeneration)
-		// Preserve existing identities that already fit an EC2 tag.
-		if assignment := values["assignment"]; len(assignment) > 256 {
-			values["assignment"] = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(assignment)))
-		}
+		values["assignment"] = string(l.UID)
 		identity += fmt.Sprintf("/%s/%s/%s/%s/%s/%d", l.UID, s.Scope, s.ConnectAttachmentID, s.ApplianceOuterAddress, s.InsideCIDR, s.LocalASN)
 	}
 	values["spec-hash"] = fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
@@ -119,8 +115,8 @@ func (c *Client) Attachments(i *Inventory, g *api.NektarGateway) (map[string]*At
 		recorded, ok := want[token]
 		if !ok || found[token] != nil || id == "" || (recorded != "" && recorded != id) ||
 			!matches(a.Tags, c.tags(g, nil, token)) || a.Options == nil || a.Options.Protocol != "gre" ||
-			aws.ToString(a.TransitGatewayId) != g.Spec.AWS.TransitGatewayID ||
-			aws.ToString(a.TransportTransitGatewayAttachmentId) != g.Spec.AWS.TransportAttachmentID {
+			aws.ToString(a.TransitGatewayId) != g.Spec.AWS.TransitGatewayConnect.TransitGatewayID ||
+			aws.ToString(a.TransportTransitGatewayAttachmentId) != g.Spec.AWS.TransitGatewayConnect.TransportAttachmentID {
 			return nil, ErrConflict
 		}
 		found[token] = &Attachment{ID: id, State: string(a.State)}
@@ -166,7 +162,7 @@ func once(o *ec2.Options) { o.Retryer = aws.NopRetryer{}; o.RetryMaxAttempts = 1
 func (c *Client) CreateAttachment(ctx context.Context, g *api.NektarGateway, token string) (string, error) {
 	out, err := c.ec2.CreateTransitGatewayConnect(ctx, &ec2.CreateTransitGatewayConnectInput{
 		Options:                             &types.CreateTransitGatewayConnectRequestOptions{Protocol: "gre"},
-		TransportTransitGatewayAttachmentId: &g.Spec.AWS.TransportAttachmentID,
+		TransportTransitGatewayAttachmentId: &g.Spec.AWS.TransitGatewayConnect.TransportAttachmentID,
 		TagSpecifications:                   []types.TagSpecification{{ResourceType: types.ResourceTypeTransitGatewayAttachment, Tags: c.tags(g, nil, token)}},
 	}, once)
 	if err != nil {

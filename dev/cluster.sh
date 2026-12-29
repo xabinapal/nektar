@@ -50,9 +50,13 @@ wait_for() {
     done
 }
 
-sessions() {
-    [ "$(router birdc show protocols | grep -c Established)" -eq "$1" ]
-}
+sessions() (
+    protocols=$(router birdc show protocols) || return 1
+    echo "$protocols" | awk -v want="$1" '
+        $1=="Name" && $2=="Proto" { header=1 }
+        $2=="BGP" && $6=="Established" { up++ }
+        END { exit !(header && up+0==want) }'
+)
 
 ecmp() {
     router ip -j route show exact "$vip/32" | jq -e '
@@ -101,7 +105,6 @@ case "$1" in
         sh dev/peer.sh
         kubectl apply -f dev/scenarios/echo.yaml
         kubectl wait --for=condition=Ready pod/echo --timeout=2m
-        kubectl wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}'="$vip" service/echo --timeout=1m
 
         # Two host-networked Controller replicas need two schedulable nodes.
         if [ "${KIND_NODES:-2}" -eq 2 ]; then
@@ -119,9 +122,9 @@ case "$1" in
         [ -s "$KUBECONFIG" ] || { echo "Run make dev-up first" >&2; exit 1; }
         kubectl get nodes -o wide
         kubectl -n kube-system get pods -o wide
-        kubectl get pod/echo service/echo -o wide
+        kubectl get pod/echo service/echo-cluster -o wide
         kubectl -n nektar-system get pods,leases -o wide
-        kubectl get nektargateways -A
+        kubectl get nektargateways
         kubectl get ciliumbgpnodeconfigs,ciliumbgpadvertisements
         kubectl get nektartunnels,nektaraddressleases
         router ip -br addr

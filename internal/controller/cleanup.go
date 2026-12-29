@@ -140,7 +140,6 @@ func (r *reconciler) removeAttachment(ctx context.Context, g *api.NektarGateway,
 	return errPending
 }
 
-// A namespaced Gateway cannot own cluster-scoped objects via ownerReferences.
 // Retain the assignment until its exact host generation acknowledges removal.
 func (r *reconciler) removeHost(ctx context.Context, l *api.NektarAddressLease, lost bool) error {
 	var t api.NektarTunnel

@@ -103,9 +103,6 @@ spec:
                   name:
                     minLength: 1
                     type: string
-                  namespace:
-                    minLength: 1
-                    type: string
                   uid:
                     description: |-
                       UID is a type that holds unique ID values, including UUIDs.  Because we
@@ -115,7 +112,6 @@ spec:
                     type: string
                 required:
                 - name
-                - namespace
                 - uid
                 type: object
                 x-kubernetes-validations:

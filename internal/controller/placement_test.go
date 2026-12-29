@@ -143,7 +143,7 @@ func TestLostNodeReplacement(t *testing.T) {
 	lost.Status.UnavailableSince = &old
 	list := corev1.NodeList{Items: nodes}
 	r := reconciler{}
-	if err := r.observeHosts(t.Context(), &g, list.Items, owned); err != nil || availableNodes(&list, owned) {
+	if _, err := r.observeHosts(t.Context(), &g, list.Items, nil, []*api.NektarAddressLease{lost}); err != nil || availableNodes(&list, owned) {
 		t.Fatal(err)
 	}
 	chosen, err := selectNodes(&g, list.Items, owned, nil, nil)

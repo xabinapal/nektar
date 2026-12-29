@@ -11,7 +11,22 @@ allowed() {
 allowed "$agent" update nektartunnels --subresource=status
 allowed "$controller" create nektartunnels
 allowed "$controller" create nektaraddressleases
-allowed "$controller" create ciliumbgpadvertisements
+for kind in ciliumbgpadvertisements ciliumbgppeerconfigs ciliumbgpclusterconfigs; do
+    allowed "$controller" create "$kind"
+    allowed "$controller" update "$kind"
+    allowed "$controller" delete "$kind"
+done
+allowed "$controller" get ciliumbgpnodeconfigs
+kubectl auth can-i -n kube-system --as "$controller" get configmap/cilium-config
+[ "$(kubectl auth can-i -n kube-system --as "$controller" get configmap/other)" = no ]
+[ "$(kubectl auth can-i -n kube-system --as "$controller" update configmap/cilium-config)" = no ]
+[ "$(kubectl auth can-i -n kube-system --as "$controller" list configmaps)" = no ]
+[ "$(kubectl auth can-i -n kube-system --as "$controller" watch configmaps)" = no ]
+[ "$(kubectl auth can-i -n kube-system --as "$agent" get configmap/cilium-config)" = no ]
+[ "$(allowed "$controller" patch services)" = no ]
+for user in "$controller" "$agent"; do
+    [ "$(allowed "$user" create customresourcedefinitions)" = no ]
+done
 [ "$(allowed "$agent" create ciliumbgpadvertisements)" = no ]
 [ "$(allowed "$controller" update ciliumbgpnodeconfigs)" = no ]
 [ "$(allowed "$agent" get nektaraddressleases)" = no ]
@@ -87,8 +102,16 @@ start_simulator() {
     system wait --for=condition=Ready pod/connect --timeout=45s
 }
 
+. ./tests/e2e/routing.sh
+gateway=$(kubectl create --dry-run=client -f dev/scenarios/gateway.yaml -o json)
+if [ "$1" = test ]; then
+    . ./tests/e2e/services.sh
+    publication
+fi
+kubectl apply -f dev/scenarios/loadbalancer.yaml
+kubectl wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}'="$vip" service/echo --timeout=1m
+gateway=$(echo "$gateway" | jq -c '.spec.services.addresses=["LoadBalancerIP"]')
 if [ "$1" = reliability ]; then
-    . ./tests/e2e/routing.sh
     . ./tests/e2e/reliability.sh
     exit
 fi
@@ -96,7 +119,7 @@ fi
 # One foreign peer wins the first /29 between discovery and creation.
 # Exercise automatic allocation and observe the default routing unchanged.
 start_simulator "$(echo "$fixture" | jq -c '.Collide=true')"
-sed '/    insidePool:/d; /    routeTables:/,/      propagation:/d' dev/scenarios/gateway.yaml | kubectl create -f -
+echo "$gateway" | jq 'del(.spec.aws.transitGatewayConnect.insidePool, .spec.aws.transitGatewayConnect.routeTables)' | kubectl create -f -
 kubectl wait --for=condition=HostsObserved nektargateway/lab --timeout=120s
 kubectl get nektargateway lab -o json | jq -e '
     .status.attachments[0] | .association=="tgw-rtb-00000000000000001" and .propagation==[.association]' >/dev/null
@@ -104,7 +127,7 @@ inventory | jq -e '
     .PeerCreates==2 and (.Peers|length)==3 and ([.Peers[].Inside]|unique|length)==3' >/dev/null
 if [ "$(echo "$nodes" | wc -l)" -eq 10 ]; then
     # A second audience can use the same candidates but cannot reuse a node.
-    sed 's/name: lab/name: other/; /    insidePool:/d; /  services:/,/        expose:/d' dev/scenarios/gateway.yaml | kubectl create -f -
+    echo "$gateway" | jq '.metadata.name="other" | del(.spec.aws.transitGatewayConnect.insidePool,.spec.services)' | kubectl create -f -
     kubectl wait --for=condition=HostsObserved nektargateway/other --timeout=90s
     assignments | jq -e '[.[].spec.nodeRef.uid] | unique | length==4' >/dev/null
     kubectl patch nektargateway other --type=merge -p '{"spec":{"placement":{"mode":"All","replicas":null}}}'
@@ -153,7 +176,7 @@ system delete pod/connect service/connect
 echo "Verified automatic allocation after a collision, default routing and foreign ownership"
 
 start_simulator "$fixture"
-sed 's/tgw-rtb-00000000000000004/tgw-rtb-fffffffffffffffff/' dev/scenarios/gateway.yaml | kubectl create -f -
+echo "$gateway" | jq '.spec.aws.transitGatewayConnect.routeTables.propagation[1]="tgw-rtb-fffffffffffffffff"' | kubectl create -f -
 kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=InvalidRouteTables nektargateway/lab --timeout=45s
 kubectl delete nektargateway lab --timeout=30s
 inventory | jq -e '.AttachmentCreates == 0 and .PeerCreates == 0' >/dev/null
@@ -174,21 +197,21 @@ first_create() {
 
 # Validate return networks against live outer addresses before creating anything.
 outer=$(echo "$fixture" | jq -r '.Nodes[0]')
-sed "s@203.0.113.0/24@$outer/32@;s/replicas: 2/mode: All/" dev/scenarios/gateway.yaml | kubectl create -f -
+echo "$gateway" | jq --arg outer "$outer" '.spec.returnCIDRs=[$outer+"/32"] | .spec.placement.mode="All" | del(.spec.placement.replicas)' | kubectl create -f -
 kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=InvalidReturnNetworks nektargateway/lab --timeout=45s
 kubectl delete nektargateway lab --timeout=30s
 inventory | jq -e '.AttachmentCreates == 0 and .PeerCreates == 0' >/dev/null
 
 # This pool contains one reserved /29. Reject the two-node request before
 # making any EC2 writes, then allow the unprovisioned Gateway to be deleted.
-sed 's@169.254.100.0/25@169.254.0.0/28@' dev/scenarios/gateway.yaml | kubectl create -f -
+echo "$gateway" | jq '.spec.aws.transitGatewayConnect.insidePool="169.254.0.0/28"' | kubectl create -f -
 kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=CapacityBlocked nektargateway/lab --timeout=60s
 kubectl delete nektargateway lab --timeout=30s
 inventory | jq -e '.AttachmentCreates == 0 and .PeerCreates == 0' >/dev/null
 
 # Change leaders between a committed create with a lost response and discovery.
 previous=$(leader)
-sed 's@169.254.100.0/25@169.254.100.0/28@' dev/scenarios/gateway.yaml | kubectl create -f -
+echo "$gateway" | jq '.spec.aws.transitGatewayConnect.insidePool="169.254.100.0/28"' | kubectl create -f -
 wait_for first_create
 system delete pod "$(leader_pod "$previous")"
 wait_for changed_leader
@@ -284,7 +307,6 @@ kubectl get service echo -o json | jq '
     del(.spec.clusterIP,.spec.clusterIPs)' | kubectl create -f -
 kubectl wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}'=198.51.100.11 service/private --timeout=1m
 expect_empty kubectl get ciliumbgpadvertisements -o name
-. ./tests/e2e/routing.sh
 . ./dev/scenarios/ecmp.sh
 
 # A blocked expansion must still withdraw a current host failure.
@@ -310,7 +332,7 @@ kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved"
 wait_for withdrawn
 expect_empty kubectl get ciliumbgpadvertisement -o name
 [ "$(assignments)" = "$before" ]
-kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":2},"services":{"selector":{"matchLabels":{"expose":"nektar"}}}}}'
+kubectl patch nektargateway lab --type=merge -p "$(echo "$gateway" | jq -c '{spec:{placement:{replicas:2},services:.spec.services}}')"
 wait_for advertised 4
 if [ "$(echo "$nodes" | wc -l)" -gt 2 ]; then
     kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":3},"services":null}}'
@@ -318,7 +340,7 @@ if [ "$(echo "$nodes" | wc -l)" -gt 2 ]; then
     wait_for withdrawn
     expect_empty kubectl get ciliumbgpadvertisement -o name
     [ "$(assignments)" = "$before" ]
-    kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":2},"services":{"selector":{"matchLabels":{"expose":"nektar"}}}}}'
+    kubectl patch nektargateway lab --type=merge -p "$(echo "$gateway" | jq -c '{spec:{placement:{replicas:2},services:.spec.services}}')"
     wait_for advertised 4
 fi
 echo "Verified withdrawal during blocked placement and recovery"

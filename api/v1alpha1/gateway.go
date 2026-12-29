@@ -3,6 +3,7 @@ package v1alpha1
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 // +kubebuilder:object:root=true
+// +kubebuilder:resource:scope=Cluster
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Desired",type=integer,JSONPath=".status.desired"
 // +kubebuilder:printcolumn:name="Assigned",type=integer,JSONPath=".status.assigned"
@@ -28,7 +29,7 @@ type GatewaySpec struct {
 	AWS       GatewayAWS `json:"aws"`
 	Placement Placement  `json:"placement"`
 	BGP       GatewayBGP `json:"bgp"`
-	// Services opts in to publication of LoadBalancer IPv4 addresses in this namespace.
+	// Services selects IPv4 addresses to advertise. Omit it to publish no routes.
 	Services *GatewayServices `json:"services,omitempty"`
 	// ReturnCIDRs lists external client networks routed over each assigned tunnel.
 	// +kubebuilder:validation:XValidation:rule="self.all(a, self.filter(b, cidr(a).containsCIDR(cidr(b))).size() == 1)",message="return networks must be disjoint"
@@ -43,6 +44,10 @@ type GatewaySpec struct {
 type ReturnCIDRs []string
 
 type GatewayAWS struct {
+	TransitGatewayConnect TransitGatewayConnect `json:"transitGatewayConnect"`
+}
+
+type TransitGatewayConnect struct {
 	// InsidePool optionally restricts peer allocation to a dedicated range.
 	// +kubebuilder:default="169.254.0.0/16"
 	// +kubebuilder:validation:MaxLength=18
@@ -100,15 +105,30 @@ type AttachmentStatus struct {
 }
 
 type GatewayServices struct {
+	// Namespaces authorizes Services in exactly these namespaces.
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	Namespaces []string `json:"namespaces"`
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:Enum=ClusterIP;LoadBalancerIP
+	Addresses []string `json:"addresses"`
+	// +kubebuilder:validation:XValidation:rule="!has(self.matchLabels) || !('io.kubernetes.service.name' in self.matchLabels || 'io.kubernetes.service.namespace' in self.matchLabels)",message="Service name and namespace labels are reserved"
+	// +kubebuilder:validation:XValidation:rule="!has(self.matchExpressions) || self.matchExpressions.all(e, !(e.key in ['io.kubernetes.service.name','io.kubernetes.service.namespace']))",message="Service name and namespace expressions are reserved"
 	// +kubebuilder:validation:XValidation:rule="has(self.matchLabels) && size(self.matchLabels) > 0",message="provide at least one Service match label"
 	// +kubebuilder:validation:XValidation:rule="!has(self.matchExpressions) || self.matchExpressions.all(e, e.operator in ['In','NotIn'] ? has(e.values) && size(e.values) > 0 : e.operator in ['Exists','DoesNotExist'] && (!has(e.values) || size(e.values) == 0))",message="use In or NotIn with values, or Exists or DoesNotExist without values"
 	Selector metav1.LabelSelector `json:"selector"`
 }
 
 type ServiceStatus struct {
-	Name   string   `json:"name"`
-	Policy string   `json:"policy"`
-	IPv4   []string `json:"ipv4,omitempty"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	// +kubebuilder:validation:Enum=ClusterIP;LoadBalancerIP
+	AddressType string   `json:"addressType"`
+	Policy      string   `json:"policy"`
+	IPv4        []string `json:"ipv4,omitempty"`
 	// Eligible counts distinct selected nodes with usable endpoints.
 	Eligible int32 `json:"eligible"`
 	// ConfiguredPaths counts eligible peers with a live session and an active
@@ -138,7 +158,9 @@ type GatewayStatus struct {
 	BGP              []BGPStatus       `json:"bgp,omitempty"`
 	PendingPlacement *PendingPlacement `json:"pendingPlacement,omitempty"`
 	// +listType=map
+	// +listMapKey=namespace
 	// +listMapKey=name
+	// +listMapKey=addressType
 	Services                 []ServiceStatus    `json:"services,omitempty"`
 	Attachments              []AttachmentStatus `json:"attachments,omitempty"`
 	Desired                  int32              `json:"desired"`

@@ -59,7 +59,7 @@ test_local() {
     wait_for local_paths "$1"
 }
 
-sed 's/replicas: 2/replicas: 4/' dev/scenarios/gateway.yaml | kubectl create -f -
+echo "$gateway" | jq '.spec.placement.replicas=4' | kubectl create -f -
 wait_for converged 4
 inventory | jq -e '(.Attachments | length == 1) and (.Peers | length == 4)' >/dev/null
 fixed=$(assignments)
@@ -100,7 +100,7 @@ client_pid=$!
 kubectl label pod $backends receive- >/dev/null
 pending_move() {
     kubectl get nektargateway lab -o json | jq -e '
-        .status.services[0].eligible == 0 and (.status.pendingPlacement.nodes | length == 4)' >/dev/null
+        any(.status.services[]; .namespace=="default" and .name=="echo" and .eligible==0) and (.status.pendingPlacement.nodes | length == 4)' >/dev/null
 }
 wait_for pending_move
 [ "$(assignments)" = "$fixed" ]
@@ -113,7 +113,7 @@ steady_paths
 assignments | jq -e --argjson old "$fixed" '($old - .) == []' >/dev/null
 moved() {
     sync_bgp && converged 4 && kubectl get nektargateway lab -o json | jq -e '
-        .status.services[0].configuredPaths == 2 and .status.pendingPlacement == null' >/dev/null && steady_paths
+        any(.status.services[]; .namespace=="default" and .name=="echo" and .configuredPaths==2) and .status.pendingPlacement == null' >/dev/null && steady_paths
 }
 wait_for moved
 assignments | jq -e --argjson old "$fixed" '(. - $old) | length == 2' >/dev/null
@@ -213,7 +213,7 @@ backends=$(kubectl get pods -l app=local -o json | jq -r --argjson nodes "$keep"
 kubectl label pod $backends receive- >/dev/null
 wait_for withdrawn
 wait_for coverage 0 4
-kubectl wait --for=jsonpath='{.status.services[0].reason}'=NoEligibleGateway nektargateway/lab --timeout=45s
+kubectl wait --for=jsonpath='{.status.services[?(@.name=="echo")].reason}'=NoEligibleGateway nektargateway/lab --timeout=45s
 expect_empty kubectl get ciliumbgpadvertisement -o name
 kubectl label pod $backends receive=yes >/dev/null
 wait_for local_paths 2

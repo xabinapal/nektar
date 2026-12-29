@@ -51,7 +51,7 @@ func TestInventoryPages(t *testing.T) {
 			defer srv.Close()
 			c := newClient(aws.Config{Region: "eu-west-1", BaseEndpoint: aws.String(srv.URL), Credentials: aws.AnonymousCredentials{}}, "cluster", time.Second)
 			var g api.NektarGateway
-			g.Spec.AWS.TransitGatewayID, g.Spec.AWS.TransportAttachmentID = "tgw", "transport"
+			g.Spec.AWS.TransitGatewayConnect.TransitGatewayID, g.Spec.AWS.TransitGatewayConnect.TransportAttachmentID = "tgw", "transport"
 			inv, err := c.Inspect(t.Context(), &g)
 			if deny != "none" {
 				if err == nil || inv != nil {
@@ -98,9 +98,9 @@ func TestPeerIdentity(t *testing.T) {
 			p := Peer{raw: &types.TransitGatewayConnectPeer{
 				TransitGatewayConnectPeerId: aws.String("tgw-connect-peer-00000000000000001"), ConnectPeerConfiguration: config,
 			}}
-			s, err := p.Assignment(&g, &node, 5)
+			s, err := p.Assignment(&g, &node, api.AddressLeaseSpec{AssignmentGeneration: 5, GatewayRef: api.GatewayReference{Name: "edge", UID: "gateway"}})
 			if name == "valid" {
-				if err != nil || s.AssignmentGeneration != 5 || s.GRE.RemoteAddresses[0] != "169.254.100.2" {
+				if err != nil || s.GatewayRef.UID != "gateway" || s.AssignmentGeneration != 5 || s.GRE.RemoteAddresses[0] != "169.254.100.2" {
 					t.Fatalf("bad assignment: %+v %v", s, err)
 				}
 			} else if err == nil {

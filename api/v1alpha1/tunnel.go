@@ -45,8 +45,6 @@ type TunnelSpec struct {
 
 type GatewayReference struct {
 	// +kubebuilder:validation:MinLength=1
-	Namespace string `json:"namespace"`
-	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:MinLength=1

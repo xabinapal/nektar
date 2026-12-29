@@ -5,15 +5,25 @@
   "properties": {
     "controller": {
       "type": "object",
-      "required": ["replicas", "image", "serviceAccount"],
+      "required": ["replicas", "image", "serviceAccount", "ciliumNamespace"],
       "properties": {
+        "ciliumNamespace": { "type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" },
         "replicas": { "type": "integer", "minimum": 1 },
         "image": { "$ref": "#/definitions/image" },
         "serviceAccount": {
           "type": "object",
           "properties": { "annotations": { "type": "object", "additionalProperties": { "type": "string" } } }
         },
-        "env": { "type": "array", "items": { "type": "object", "required": ["name"] } }
+        "env": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string", "not": { "enum": ["AGENT_NODE_SELECTOR", "CILIUM_NAMESPACE"] } }
+            }
+          }
+        }
       }
     },
     "agent": {

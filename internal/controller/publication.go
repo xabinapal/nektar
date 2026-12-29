@@ -3,213 +3,143 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
+	"maps"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
+	"github.com/dvzrio/nektar/internal/cilium"
+	"github.com/dvzrio/nektar/internal/services"
 )
 
-// Cilium reports per-neighbor counts, not the list of prefixes. Never infer
-// two paths from the two neighbors on the same Connect peer.
-func observe(u *unstructured.Unstructured, l *api.NektarAddressLease, t *api.NektarTunnel, expected int32) api.BGPStatus {
-	result := api.BGPStatus{Node: l.Spec.NodeRef.Name, ExpectedIPv4: expected}
-	if u == nil {
-		return result
-	}
-	instances, _, _ := unstructured.NestedSlice(u.Object, "status", "bgpInstances")
-	if len(instances) != 1 {
-		return result
-	}
-	instance, _ := instances[0].(object)
-	if instance["name"] != bgpName(l) || instance["localASN"] != int64(t.Spec.BGP.LocalASN) {
-		return result
-	}
-	peers, _, _ := unstructured.NestedSlice(instance, "peers")
-	matched := 0
-	for i, ip := range t.Spec.GRE.RemoteAddresses {
-		for _, item := range peers {
-			p, _ := item.(object)
-			if p["peerAddress"] != ip || p["name"] != fmt.Sprintf("a%d", i+1) || p["peerASN"] != int64(t.Spec.BGP.RemoteASN) || p["peeringState"] != "established" {
-				continue
+func readyTunnel(t *api.NektarTunnel) bool {
+	return current(t, "HostObserved") && current(t, "CiliumAttached") && t.Status.Interface != ""
+}
+
+func (s selection) retained(intent *api.GatewayServices, node string, prior cilium.Grants) cilium.Grants {
+	keep := make(cilium.Grants)
+	if s.listFailed {
+		// The live rules have already been checked against the exact selector.
+		for k, v := range prior {
+			if slices.Contains(intent.Namespaces, k.Namespace) && slices.Contains(intent.Addresses, k.AddressType) &&
+				(k.AddressType != "ClusterIP" || s.clusterBlock == "") {
+				keep[k] = v
 			}
-			result.Established = append(result.Established, ip)
-			counts, _, _ := unstructured.NestedSlice(p, "routeCount")
-			for _, item := range counts {
-				c, _ := item.(object)
-				if c["afi"] == "ipv4" && c["safi"] == "unicast" && c["advertised"] == int64(expected) {
-					matched++
-					break
-				}
-			}
-			break
+		}
+		return keep
+	}
+	for _, row := range s.rows {
+		digest, ok := prior[row.Key]
+		if ok && (row.Eligible(node) || row.Blocked == "" && s.unread[row.Namespace]) && digest == row.Fingerprint() {
+			keep[row.Key] = digest
 		}
 	}
-	result.RoutesMatched = matched > 0 && matched == len(result.Established)
-	return result
+	return keep
 }
 
-// Keep the original label restrictions live in Cilium as well. A removed
-// opt-in label must stop publication even while the Controller is down.
-func serviceSpec(g *api.NektarGateway, names []string) (object, error) {
-	sel := g.Spec.Services.Selector.DeepCopy()
-	sel.MatchExpressions = append(sel.MatchExpressions,
-		metav1.LabelSelectorRequirement{Key: "io.kubernetes.service.namespace", Operator: "In", Values: []string{g.Namespace}},
-		metav1.LabelSelectorRequirement{Key: "io.kubernetes.service.name", Operator: "In", Values: names})
-	selector, err := runtime.DefaultUnstructuredConverter.ToUnstructured(sel)
-	if err != nil {
-		return nil, err
-	}
-	return object{"advertisements": []any{object{"advertisementType": "Service", "service": object{"addresses": []any{"LoadBalancerIP"}}, "selector": selector}}}, nil
-}
-
-// Restrict existing advertisements independently of new placement. A label
-// change on a Gateway does not affect a selector already installed in Cilium.
-func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]*api.NektarAddressLease, services []service) error {
+// Restrict every lease before cloud discovery. Never widen a grant here.
+func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, owned []*api.NektarAddressLease, hosts map[types.UID]path, snapshot selection, configs *cilium.Selectors) error {
 	selector, invalid := metav1.LabelSelectorAsSelector(&g.Spec.Placement.NodeSelector)
 	var pending error
-	for id, l := range owned {
-		u, err := r.ownedConfig(ctx, l, advertisement)
+	for _, l := range owned {
+		u, err := r.bgp.Advertisement(ctx, l, g.Spec.Services, snapshot.rows)
 		if err != nil {
-			if errors.Is(err, errBGPConflict) {
-				continue // Never touch foreign objects.
+			if !errors.Is(err, cilium.ErrConflict) {
+				pending = err
 			}
-			return err
+			continue
 		}
 		if u == nil {
 			continue
 		}
-		var keep []string
-		if invalid == nil && l.Status.UnavailableSince == nil && !l.Status.Draining && slices.ContainsFunc(nodes, func(n corev1.Node) bool {
-			return n.UID == id && matchesHost(&n, l) && selector.Matches(labels.Set(n.Labels))
-		}) {
-			prior := admitted(u)
-			for _, s := range services {
-				if s.eligible(l.Spec.NodeRef.Name) && prior[s.Name] {
-					keep = append(keep, s.Name)
+		var keep cilium.Grants
+		// During a failed Node or Tunnel read, prune only known revocations.
+		host, ready := hosts[l.UID]
+		drift := slices.ContainsFunc(g.Status.Attachments, func(ref api.AttachmentStatus) bool {
+			return ref.ID == l.Spec.ConnectAttachmentID && !tablesMatch(ref, g.Spec.AWS.TransitGatewayConnect.RouteTables)
+		})
+		if invalid == nil && l.Status.Published && !l.Status.Draining && l.Status.UnavailableSince == nil && !drift && ready && (host.node == nil || selector.Matches(labels.Set(host.node.Labels))) {
+			keep = snapshot.retained(g.Spec.Services, l.Spec.NodeRef.Name, u.Admitted)
+			if len(keep) > 0 && host.node != nil && host.tunnel != nil {
+				up, err := r.bgp.HasSession(ctx, host.node, l, host.tunnel, configs)
+				switch {
+				case errors.Is(err, cilium.ErrConflict):
+					keep = nil
+				case err != nil:
+					pending = err
+				case !up:
+					keep = nil
 				}
 			}
 		}
-		if len(keep) == 0 {
-			err = r.deleteConfig(ctx, l, advertisement)
-		} else {
-			spec, e := serviceSpec(g, keep)
-			if e != nil {
-				return e
-			}
-			_, err = r.updateConfig(ctx, l, u, spec)
-		}
-		if err != nil {
+		if err := r.bgp.Advertise(ctx, g.Spec.Services, l, u, keep); err != nil {
 			pending = err
 		}
 	}
 	return pending
 }
 
-// A surviving neighbor keeps existing Services even when another Service
-// loses eligibility. Only a fully established pair can admit new names.
-func admitted(u *unstructured.Unstructured) map[string]bool {
-	if u == nil || u.GetDeletionTimestamp() != nil {
-		return nil
+func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, rows []services.Resolved, configs *cilium.Selectors) error {
+	if !readyTunnel(t) {
+		return r.bgp.Unpublish(ctx, l)
 	}
-	ads, _, _ := unstructured.NestedSlice(u.Object, "spec", "advertisements")
-	if len(ads) != 1 {
-		return nil
+	grants := make(cilium.Grants)
+	var expected int32
+	for _, s := range rows {
+		if s.Eligible(n.Name) {
+			grants[s.Key] = s.Fingerprint()
+			// Resolution removes duplicates and withholds all shared addresses.
+			for range s.IPv4 {
+				expected++
+			}
+		}
 	}
-	ad, _ := ads[0].(object)
-	exprs, _, _ := unstructured.NestedSlice(ad, "selector", "matchExpressions")
-	// Only serviceSpec's final pair is ours. User expressions may use the same keys.
-	if len(exprs) < 2 {
-		return nil
-	}
-	ns, _ := exprs[len(exprs)-2].(object)
-	name, _ := exprs[len(exprs)-1].(object)
-	if ns["key"] != "io.kubernetes.service.namespace" || ns["operator"] != "In" ||
-		name["key"] != "io.kubernetes.service.name" || name["operator"] != "In" {
-		return nil
-	}
-	names, _, _ := unstructured.NestedStringSlice(name, "values")
-	prior := make(map[string]bool, len(names))
-	for _, n := range names {
-		prior[n] = true
-	}
-	return prior
-}
-
-func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, services []service, configs *unstructured.UnstructuredList) error {
-	if !current(t, "HostObserved") || !current(t, "CiliumAttached") || t.Status.Interface == "" {
-		return r.deleteConfig(ctx, l, advertisement)
-	}
-	if err := r.checkSelectors(ctx, n, l, configs); err != nil {
-		if errors.Is(err, errBGPConflict) {
-			if withdraw := r.deleteConfig(ctx, l, advertisement); withdraw != nil {
+	status, err := r.bgp.Configure(ctx, n, l, t, configs, expected)
+	if err != nil {
+		if errors.Is(err, cilium.ErrConflict) {
+			if withdraw := r.bgp.Unpublish(ctx, l); withdraw != nil {
 				return withdraw
 			}
 		}
 		return err
 	}
-	if _, err := r.ensureConfig(ctx, l, peerConfig, peerSpec(l, t.Status.Interface)); err != nil {
-		return err
-	}
-	cfg, err := r.ensureConfig(ctx, l, clusterConfig, clusterSpec(l, n.Labels[corev1.LabelHostname], t))
+	return r.writeGrants(ctx, g, l, rows, status, grants, func() ([]string, error) {
+		return cilium.LiveSessions(ctx, internalIP(n), l, t.Spec)
+	})
+}
+
+func (r *reconciler) writeGrants(ctx context.Context, g *api.NektarGateway, l *api.NektarAddressLease, rows []services.Resolved, status api.BGPStatus, grants cilium.Grants, sessions func() ([]string, error)) error {
+	existing, err := r.bgp.Advertisement(ctx, l, g.Spec.Services, rows)
 	if err != nil {
 		return err
 	}
-	u, err := r.nodeBGP(ctx, n.Name)
-	if err != nil {
-		return err
+	var prior cilium.Grants
+	if existing != nil {
+		prior = existing.Admitted
 	}
-	if u != nil && !metav1.IsControlledBy(u, cfg) {
-		return errBGPConflict
-	}
-	ips := map[string]bool{}
-	for _, s := range services {
-		if s.eligible(n.Name) {
-			for _, ip := range s.IPv4 {
-				ips[ip] = true
-			}
-		}
-	}
-	var expected int32
-	for range ips {
-		expected++
-	}
-	status := observe(u, l, t, expected)
-	g.Status.BGP = append(g.Status.BGP, status)
-	if len(ips) == 0 || len(status.Established) == 0 {
-		return r.deleteConfig(ctx, l, advertisement)
-	}
-	var prior map[string]bool
-	if len(status.Established) == 1 {
-		existing, err := r.ownedConfig(ctx, l, advertisement)
+	// Check both peers in the same live scrape only when adding grants.
+	if len(status.Established) == 2 && len(grants) > 0 && !maps.Equal(grants, prior) {
+		live, err := sessions()
 		if err != nil {
 			return err
 		}
-		prior = admitted(existing)
-		if len(prior) == 0 {
-			return r.deleteConfig(ctx, l, advertisement)
+		if len(live) < 2 {
+			status.Established = live
+			status.RoutesMatched = false
 		}
 	}
-	var names []string
-	var selected []int
-	for i, s := range services {
-		if s.eligible(n.Name) && (prior == nil || prior[s.Name]) {
-			names = append(names, s.Name)
-			selected = append(selected, i)
-		}
+	g.Status.BGP = append(g.Status.BGP, status)
+	if len(status.Established) == 0 {
+		grants = nil
+	} else if len(status.Established) == 1 {
+		maps.DeleteFunc(grants, func(k services.Key, v string) bool { return prior[k] != v })
 	}
-	if len(names) == 0 {
-		return r.deleteConfig(ctx, l, advertisement)
-	}
-	spec, err := serviceSpec(g, names)
-	if err != nil {
-		return err
+	if len(grants) == 0 {
+		return r.bgp.Advertise(ctx, g.Spec.Services, l, existing, nil)
 	}
 	// Persist the obligation before the first write, including a lost reply.
 	if !l.Status.Published {
@@ -218,11 +148,14 @@ func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev
 			return err
 		}
 	}
-	if _, err := r.ensureConfig(ctx, l, advertisement, spec); err != nil {
+	if err := r.bgp.Advertise(ctx, g.Spec.Services, l, existing, grants); err != nil {
 		return err
 	}
-	for _, i := range selected {
-		g.Status.Services[i].ConfiguredPaths++
+	for i := range g.Status.Services {
+		s := &g.Status.Services[i]
+		if _, ok := grants[services.Key{Namespace: s.Namespace, Name: s.Name, AddressType: s.AddressType}]; ok {
+			s.ConfiguredPaths++
+		}
 	}
 	return nil
 }
@@ -230,7 +163,7 @@ func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev
 // Remove the selector first. Wait for Cilium to release its per-node BGP
 // instance before permitting the Agent to dismantle the GRE link.
 func (r *reconciler) withdraw(ctx context.Context, l *api.NektarAddressLease, lost bool) error {
-	if err := r.deleteConfig(ctx, l, advertisement); err != nil {
+	if err := r.bgp.Unpublish(ctx, l); err != nil {
 		return err
 	}
 	if l.Status.Published && !lost {
@@ -242,18 +175,5 @@ func (r *reconciler) withdraw(ctx context.Context, l *api.NektarAddressLease, lo
 			return err
 		}
 	}
-	if err := r.deleteConfig(ctx, l, clusterConfig); err != nil {
-		return err
-	}
-	u, err := r.nodeBGP(ctx, l.Spec.NodeRef.Name)
-	if err != nil {
-		return err
-	}
-	if u != nil {
-		owner := metav1.GetControllerOf(u)
-		if owner != nil && owner.Name == bgpName(l) {
-			return errPending
-		}
-	}
-	return r.deleteConfig(ctx, l, peerConfig)
+	return r.bgp.Remove(ctx, l)
 }

@@ -8,13 +8,15 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"time"
+
+	"github.com/dvzrio/nektar/internal/services"
 
 	corev1 "k8s.io/api/core/v1"
 	discovery "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/util/flowcontrol"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -28,12 +30,12 @@ import (
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 	"github.com/dvzrio/nektar/internal/allocator"
 	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
+	"github.com/dvzrio/nektar/internal/cilium"
 )
 
 const finalizer = "nektar.dvzr.io/assignments"
 
 var (
-	errObservation = errors.New("waiting for current IPv4 route counts from both Cilium BGP neighbors")
 	errRoutes      = errors.New("invalid return networks")
 	errPending     = errors.New("waiting for current Connect resources")
 	errUncertain   = errors.New("waiting for confirmation of a previous create")
@@ -45,10 +47,12 @@ var (
 
 type reconciler struct {
 	client.Client
-	reader     client.Reader
-	cloud      *tgwconnect.Client
-	agentNodes client.MatchingLabels
-	backoff    *flowcontrol.Backoff
+	reader          client.Reader
+	bgp             cilium.Client
+	cloud           *tgwconnect.Client
+	agentNodes      client.MatchingLabels
+	ciliumNamespace string
+	backoff         *flowcontrol.Backoff
 }
 
 func Setup(ctx context.Context, mgr ctrl.Manager) error {
@@ -63,8 +67,10 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 		return err
 	}
 	r := &reconciler{
-		Client: mgr.GetClient(), reader: mgr.GetAPIReader(),
+		ciliumNamespace: os.Getenv("CILIUM_NAMESPACE"),
+		Client:          mgr.GetClient(), reader: mgr.GetAPIReader(),
 		cloud:   cloud,
+		bgp:     cilium.Client{Reader: mgr.GetAPIReader(), Writer: mgr.GetClient()},
 		backoff: flowcontrol.NewBackOffWithJitter(2*time.Second, 45*time.Second, 0.25),
 	}
 	if err := json.Unmarshal([]byte(os.Getenv("AGENT_NODE_SELECTOR")), &r.agentNodes); err != nil || len(r.agentNodes) == 0 {
@@ -77,35 +83,16 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 	}}
 	// Enqueue only from the local cache. A resync still covers missed events.
 	affected := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-		// EndpointSlice labels describe the slice. Match its parent Service.
-		if slice, ok := obj.(*discovery.EndpointSlice); ok {
-			var svc corev1.Service
-			key := client.ObjectKey{Namespace: slice.Namespace, Name: slice.Labels[discovery.LabelServiceName]}
-			if key.Name == "" || mgr.GetClient().Get(ctx, key, &svc) != nil {
-				return nil
-			}
-			obj = &svc
-		}
-		if svc, ok := obj.(*corev1.Service); ok && svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
-			return nil
-		}
 		var list api.NektarGatewayList
-		if err := mgr.GetClient().List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		if err := mgr.GetClient().List(ctx, &list); err != nil {
 			return nil
 		}
 		var keys []reconcile.Request
 		for i := range list.Items {
 			g := &list.Items[i]
-			if obj.GetNamespace() != "" {
-				if g.Spec.Services == nil {
-					continue
-				}
-				selector, err := metav1.LabelSelectorAsSelector(&g.Spec.Services.Selector)
-				if err != nil || !selector.Matches(labels.Set(obj.GetLabels())) {
-					continue
-				}
+			if affectedBy(g.Spec.Services, obj) {
+				keys = append(keys, reconcile.Request{NamespacedName: client.ObjectKey{Name: g.Name}})
 			}
-			keys = append(keys, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(g)})
 		}
 		return keys
 	})
@@ -121,8 +108,21 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 		Watches(&discovery.EndpointSlice{}, affected).
 		Watches(&api.NektarTunnel{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 			ref := obj.(*api.NektarTunnel).Spec.GatewayRef
-			return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}}}
+			return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: ref.Name}}}
 		}), builder.WithPredicates(predicate.Funcs{UpdateFunc: tunnelChanged})).Complete(r)
+}
+
+// The map handler checks both objects on update. Even a Service outside
+// the selected namespaces can claim or release an advertised address.
+func affectedBy(intent *api.GatewayServices, obj client.Object) bool {
+	switch obj.(type) {
+	case *corev1.Service:
+		return intent != nil
+	case *discovery.EndpointSlice:
+		return intent != nil && slices.Contains(intent.Namespaces, obj.GetNamespace())
+	default:
+		return true
+	}
 }
 
 // Do not turn each healthy Agent heartbeat into a full EC2 inventory.
@@ -140,7 +140,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var g api.NektarGateway
 	if err := r.reader.Get(ctx, req.NamespacedName, &g); err != nil {
 		if client.IgnoreNotFound(err) == nil {
-			forgetMetrics(req.Namespace, req.Name)
+			forgetMetrics(req.Name)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -175,16 +175,16 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	switch {
 	case err == nil:
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, "PeersMatched", "All requested peers are assigned"
-	case errors.Is(err, errPending):
+	case errors.Is(err, errPending), errors.Is(err, cilium.ErrPending):
 		delay = time.Second
-		condition.Reason, condition.Message = "Progressing", errPending.Error()
-	case errors.Is(err, errObservation):
+		condition.Reason, condition.Message = "Progressing", err.Error()
+	case errors.Is(err, cilium.ErrObservation):
 		delay = 2 * time.Second
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "WaitingForRoutes", err.Error()
 	case errors.Is(err, errUncertain):
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "CreateUnconfirmed", errUncertain.Error()
-	case errors.Is(err, errBGPConflict):
-		condition.Reason, condition.Message = "BGPConflict", errBGPConflict.Error()
+	case errors.Is(err, cilium.ErrConflict):
+		condition.Reason, condition.Message = "BGPConflict", cilium.ErrConflict.Error()
 	case errors.Is(err, tgwconnect.ErrConflict):
 		condition.Reason, condition.Message = "OwnershipConflict", tgwconnect.ErrConflict.Error()
 	case errors.Is(err, errDisruption):
@@ -195,8 +195,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		condition.Reason, condition.Message = "InvalidRouteTables", err.Error()
 	case errors.Is(err, errRoutes):
 		condition.Reason, condition.Message = "InvalidReturnNetworks", err.Error()
-	case errors.Is(err, errServiceSelector):
-		condition.Reason, condition.Message = "InvalidServiceSelector", errServiceSelector.Error()
+	case errors.Is(err, services.ErrSelector):
+		condition.Reason, condition.Message = "InvalidServiceSelector", services.ErrSelector.Error()
 	case errors.Is(err, errUnavailable):
 		condition.Reason, condition.Message = "NodeUnavailable", err.Error()
 	case errors.Is(err, errPlacement):
@@ -244,7 +244,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 }
 
 func gatewayRef(g *api.NektarGateway) api.GatewayReference {
-	return api.GatewayReference{Namespace: g.Namespace, Name: g.Name, UID: g.UID}
+	return api.GatewayReference{Name: g.Name, UID: g.UID}
 }
 
 func tunnelName(l *api.NektarAddressLease) string {
@@ -275,7 +275,7 @@ func updatePublication(g *api.NektarGateway, err error) {
 	for i := range g.Status.Services {
 		s := &g.Status.Services[i]
 		switch {
-		case s.Eligible == 0:
+		case s.Eligible == 0 || s.Reason == "PlacementPending":
 			continue
 		case err != nil:
 			s.Reason = "Reconciling"
@@ -291,7 +291,7 @@ func updatePublication(g *api.NektarGateway, err error) {
 	case err != nil:
 		c.Status, c.Reason, c.Message = metav1.ConditionUnknown, "Reconciling", "Waiting for current assignments"
 	case len(g.Status.Services) == 0:
-		c.Status, c.Reason, c.Message = metav1.ConditionFalse, "NoServices", "No matching LoadBalancer Services"
+		c.Status, c.Reason, c.Message = metav1.ConditionFalse, "NoServices", "No matching Services"
 	default:
 		worst := g.Status.Services[0]
 		for _, s := range g.Status.Services[1:] {
@@ -301,7 +301,7 @@ func updatePublication(g *api.NektarGateway, err error) {
 		}
 		if worst.ConfiguredPaths < 2 {
 			c.Status, c.Reason = metav1.ConditionFalse, worst.Reason
-			c.Message = fmt.Sprintf("Service %s has %d configured paths. See status.services for all selected Services", worst.Name, worst.ConfiguredPaths)
+			c.Message = fmt.Sprintf("Service %s/%s (%s) has %d configured paths", worst.Namespace, worst.Name, worst.AddressType, worst.ConfiguredPaths)
 		}
 	}
 	meta.SetStatusCondition(&g.Status.Conditions, c)

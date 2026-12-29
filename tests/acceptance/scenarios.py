@@ -23,17 +23,24 @@ def fixtures(lab, net):
         stream = kubectl(
             lab, "create", "--dry-run=client", "-o", "json", "-f", f"dev/scenarios/{name}.yaml"
         )
-        return json.loads(local("jq", "-s", ".", stdin=stream))
+        return {
+            (o["kind"], o["metadata"]["name"]): o
+            for o in json.loads(local("jq", "-s", ".", stdin=stream))
+        }
 
-    pool, pod, service = read("echo")
+    pod = read("echo")["Pod", "echo"]
+    ingress = read("loadbalancer")
+    pool = ingress["CiliumLoadBalancerIPPool", "echo"]
+    service = ingress["Service", "echo"]
     pool["spec"]["blocks"] = [{"cidr": VIP + "/32"}]
     pod["spec"]["nodeSelector"] = {CANDIDATE: "true"}
     service["spec"]["loadBalancerClass"] = "io.cilium/bgp-control-plane"
     service["metadata"]["annotations"] = {"lbipam.cilium.io/ips": VIP}
-    (gateway,) = read("gateway")
+    gateway = read("gateway")["NektarGateway", "lab"]
     gateway["metadata"]["name"] = "acceptance"
     gateway["spec"]["returnCIDRs"] = [network.CLIENT]
-    gateway["spec"]["aws"] = {
+    gateway["spec"]["services"]["addresses"] = ["LoadBalancerIP"]
+    gateway["spec"]["aws"]["transitGatewayConnect"] = {
         "transitGatewayID": lab.tgw,
         "transportAttachmentID": net["nodes"]["attachment"],
         "routeTables": {"association": net["return"], "propagation": [net["allowed"]]},

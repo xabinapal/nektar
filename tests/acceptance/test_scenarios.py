@@ -26,6 +26,27 @@ class AcceptanceTest(unittest.TestCase):
         self.run.record = Mock()
         self.run.tgw = "tgw-01"
 
+    def test_gateway_uses_only_ingress_addresses(self):
+        def fixture(kind, name, **spec):
+            return json.dumps({"kind": kind, "metadata": {"name": name}, "spec": spec})
+
+        with patch(
+            "scenarios.kubectl",
+            side_effect=[
+                fixture("Service", "echo-cluster") + fixture("Pod", "echo"),
+                fixture("Service", "echo") + fixture("CiliumLoadBalancerIPPool", "echo"),
+                fixture("NektarGateway", "lab", aws={}, services={"namespaces": ["default"]}),
+            ],
+        ):
+            resources = scenarios.fixtures(
+                self.run, {"nodes": {"attachment": "transport"}, "return": "in", "allowed": "out"}
+            )
+        gateway = next(o for o in resources if o["kind"] == "NektarGateway")
+        self.assertNotIn("namespace", gateway["metadata"])
+        spec = gateway["spec"]
+        self.assertEqual(spec["services"]["addresses"], ["LoadBalancerIP"])
+        self.assertEqual(spec["aws"]["transitGatewayConnect"]["transportAttachmentID"], "transport")
+
     def test_ci_cannot_access_aws(self):
         for flag in ("CI", "GITHUB_ACTIONS"):
             with (

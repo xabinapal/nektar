@@ -1,14 +1,3 @@
-apiVersion: cilium.io/v2
-kind: CiliumLoadBalancerIPPool
-metadata:
-  name: echo
-spec:
-  blocks:
-    - cidr: 198.51.100.10/32
-  serviceSelector:
-    matchLabels:
-      app: echo
----
 apiVersion: v1
 kind: Pod
 metadata:
@@ -29,14 +18,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: echo
+  name: echo-cluster
   labels:
     app: echo
     expose: nektar
 spec:
-  type: LoadBalancer
-  externalTrafficPolicy: Cluster
-  allocateLoadBalancerNodePorts: false
   selector:
     app: echo
   ports:

@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
+	"github.com/dvzrio/nektar/internal/services"
 )
 
 func internalIP(n *corev1.Node) string {
@@ -37,11 +38,20 @@ func matchesHost(n *corev1.Node, l *api.NektarAddressLease) bool {
 	return n.UID == l.Spec.NodeRef.UID && n.Name == l.Spec.NodeRef.Name && internalIP(n) == l.Spec.ApplianceOuterAddress && readyNode(n)
 }
 
+type path struct {
+	node   *corev1.Node
+	tunnel *api.NektarTunnel
+}
+
+func assigned(l *api.NektarAddressLease, t *api.NektarTunnel) bool {
+	return t.Spec.GatewayRef == l.Spec.GatewayRef && t.Spec.NodeRef == l.Spec.NodeRef &&
+		t.Spec.AssignmentGeneration == l.Spec.AssignmentGeneration && t.Spec.AWS.ConnectPeerID == l.Status.ConnectPeerID &&
+		t.DeletionTimestamp == nil && t.Spec.DesiredState == "Present"
+}
+
 // A Ready kubelet is not proof that its Agent can maintain a tunnel.
 func failedPath(l *api.NektarAddressLease, t *api.NektarTunnel) bool {
-	if t.Spec.GatewayRef != l.Spec.GatewayRef || t.Spec.NodeRef != l.Spec.NodeRef ||
-		t.Spec.AssignmentGeneration != l.Spec.AssignmentGeneration || t.Spec.AWS.ConnectPeerID != l.Status.ConnectPeerID ||
-		t.DeletionTimestamp != nil || t.Spec.DesiredState != "Present" {
+	if !assigned(l, t) {
 		return false
 	}
 	// Allow a new assignment to converge before looking for a replacement.
@@ -51,16 +61,33 @@ func failedPath(l *api.NektarAddressLease, t *api.NektarTunnel) bool {
 	return !current(t, "HostObserved") || !current(t, "CiliumAttached")
 }
 
-func (r *reconciler) observeHosts(ctx context.Context, g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]*api.NektarAddressLease) error {
+func (r *reconciler) observeHosts(ctx context.Context, g *api.NektarGateway, nodes []corev1.Node, nodeErr error, owned []*api.NektarAddressLease) (map[types.UID]path, error) {
+	pending := nodeErr
+	hosts := make(map[types.UID]path)
 	for _, l := range owned {
-		available := slices.ContainsFunc(nodes, func(n corev1.Node) bool { return matchesHost(&n, l) })
+		var node *corev1.Node
+		if nodeErr == nil {
+			if i := slices.IndexFunc(nodes, func(n corev1.Node) bool { return matchesHost(&n, l) }); i >= 0 {
+				node = &nodes[i]
+			}
+		}
+		// Independent tunnel evidence can still revoke a path when Nodes are unreadable.
+		available := node != nil || nodeErr != nil
 		if available && !l.Status.Draining && l.Status.ConnectPeerID != "" {
 			var t api.NektarTunnel
 			err := r.reader.Get(ctx, client.ObjectKey{Name: tunnelName(l)}, &t)
 			if client.IgnoreNotFound(err) != nil {
-				return err
+				hosts[l.UID] = path{node: node}
+				pending = err
+				continue
 			}
 			available = !failedPath(l, &t)
+			if available && assigned(l, &t) && readyTunnel(&t) {
+				hosts[l.UID] = path{node: node, tunnel: &t}
+			}
+		}
+		if nodeErr != nil {
+			continue
 		}
 		if available != (l.Status.UnavailableSince == nil) {
 			l.Status.UnavailableSince = nil
@@ -69,7 +96,7 @@ func (r *reconciler) observeHosts(ctx context.Context, g *api.NektarGateway, nod
 				l.Status.UnavailableSince = &now
 			}
 			if err := r.Status().Update(ctx, l); err != nil {
-				return err
+				pending = err
 			}
 		}
 		if !available {
@@ -77,7 +104,7 @@ func (r *reconciler) observeHosts(ctx context.Context, g *api.NektarGateway, nod
 		}
 	}
 	slices.Sort(g.Status.UnavailableNodes)
-	return nil
+	return hosts, pending
 }
 
 // Hostnames own cluster-wide Cilium resources. Outer addresses are
@@ -117,7 +144,7 @@ func availableNodes(list *corev1.NodeList, owned map[types.UID]*api.NektarAddres
 	return waiting
 }
 
-func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]*api.NektarAddressLease, occupied map[types.UID]bool, services []service) ([]*corev1.Node, error) {
+func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]*api.NektarAddressLease, occupied map[types.UID]bool, rows []services.Resolved) ([]*corev1.Node, error) {
 	p := g.Spec.Placement
 	selector, err := metav1.LabelSelectorAsSelector(&p.NodeSelector)
 	if err != nil || selector.Empty() {
@@ -176,12 +203,12 @@ func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]
 	// advertising even when full placement is impossible.
 	if blocked != nil || want < 2 || want > len(candidates) {
 		g.Status.PendingPlacement = nil
-		coverage(g, services, candidates, incumbents)
+		coverage(g, rows, candidates, incumbents)
 		return incumbents, errPlacement
 	}
 	chosen := candidates
 	if want < len(candidates) {
-		chosen = choose(candidates, want, services, owned)
+		chosen = choose(candidates, want, rows, owned)
 		slices.SortFunc(chosen, order)
 	}
 	// A scheduling blip should withdraw a route, not recycle a Connect peer.
@@ -211,7 +238,7 @@ func selectNodes(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]
 		}
 		addresses[ip] = true
 	}
-	coverage(g, services, candidates, chosen)
+	coverage(g, rows, candidates, chosen)
 	return chosen, nil
 }
 
@@ -223,10 +250,10 @@ func (a rank) compare(b rank) int {
 	return cmp.Or(cmp.Compare(a.reachable, b.reachable), cmp.Compare(a.redundant, b.redundant), cmp.Compare(a.spread, b.spread), cmp.Compare(a.retained, b.retained))
 }
 
-func choose(nodes []*corev1.Node, want int, services []service, owned map[types.UID]*api.NektarAddressLease) []*corev1.Node {
-	var local []service
-	for _, s := range services {
-		if s.Policy == "Local" && s.ready && len(s.IPv4) > 0 {
+func choose(nodes []*corev1.Node, want int, rows []services.Resolved, owned map[types.UID]*api.NektarAddressLease) []*corev1.Node {
+	var local []services.Resolved
+	for _, s := range rows {
+		if s.Policy == "Local" && s.Blocked == "" && s.Ready && len(s.IPv4) > 0 {
 			local = append(local, s)
 		}
 	}
@@ -237,7 +264,7 @@ func choose(nodes []*corev1.Node, want int, services []service, owned map[types.
 	// Services. Removing a node exactly reverses its contribution.
 	change := func(n *corev1.Node, delta int) {
 		for i, s := range local {
-			if !s.local[n.Name] {
+			if !s.Eligible(n.Name) {
 				continue
 			}
 			paths[i] += delta

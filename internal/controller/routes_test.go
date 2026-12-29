@@ -1,8 +1,6 @@
 package controller
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -10,34 +8,8 @@ import (
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
+	"github.com/dvzrio/nektar/internal/services"
 )
-
-func TestLiveRouteCounts(t *testing.T) {
-	var spec api.TunnelSpec
-	spec.BGP = api.TunnelBGP{LocalASN: 65010, RemoteASN: 64512}
-	spec.GRE.RemoteAddresses = []string{"169.254.100.2", "169.254.100.3"}
-	const metric = "cilium_bgp_control_plane_advertised_routes"
-	sample := func(last, count int) string {
-		return fmt.Sprintf("%s{instance_name=\"peer\",neighbor=\"169.254.100.%d:179\",local_asn=\"65010\",neighbor_asn=\"64512\",afi=\"ipv4\",safi=\"unicast\"} %d\n", metric, last, count)
-	}
-	empty := sample(2, 0) + sample(3, 0)
-	for _, tc := range []struct {
-		samples string
-		want    int32
-		ok      bool
-	}{
-		{empty, 0, true}, {sample(2, 1) + sample(3, 1), 1, true},
-		{"", 0, false}, {sample(2, 0), 0, false}, {sample(2, 0) + sample(2, 0), 0, false},
-		{sample(2, 0) + sample(3, 1), 0, false}, {sample(2, 0) + sample(4, 0), 0, false},
-		{strings.ReplaceAll(empty, "peer", "old"), 0, false}, {strings.ReplaceAll(empty, "64512", "123"), 0, false},
-		{strings.ReplaceAll(empty, "ipv4", "ipv6"), 0, false}, {empty, 1, false},
-	} {
-		r := strings.NewReader("# TYPE " + metric + " gauge\n" + tc.samples)
-		if err := checkRoutes(r, "peer", spec, tc.want); (err == nil) != tc.ok {
-			t.Errorf("expected %d, samples %s: %v", tc.want, tc.samples, err)
-		}
-	}
-}
 
 func TestRollingReplacement(t *testing.T) {
 	_, nodes := cluster()
@@ -47,9 +19,9 @@ func TestRollingReplacement(t *testing.T) {
 		n := nodes[i]
 		owned[n.UID] = &api.NektarAddressLease{Spec: api.AddressLeaseSpec{NodeRef: api.NodeReference{Name: n.Name, UID: n.UID}}}
 	}
-	check := func(retire *api.NektarAddressLease, need int, services ...service) {
+	check := func(retire *api.NektarAddressLease, need int, rows ...services.Resolved) {
 		t.Helper()
-		if got, n := nextStep(want, owned, services); got != retire || n != need {
+		if got, n := nextStep(want, owned, rows); got != retire || n != need {
 			t.Fatalf("unexpected step: retire %v, allocate %d", got, n)
 		}
 	}
@@ -72,9 +44,9 @@ func TestRollingReplacement(t *testing.T) {
 
 func TestOneSpareHandoff(t *testing.T) {
 	g, nodes := cluster()
-	g.Spec.AWS.InsidePool = "169.254.0.0/27" // Three usable /29s.
+	g.Spec.AWS.TransitGatewayConnect.InsidePool = "169.254.0.0/27" // Three usable /29s.
 	inv := &tgwconnect.Inventory{Scope: "test"}
-	services := []service{localService(0, 3), localService(1, 3), localService(2)}
+	rows := []services.Resolved{localService(0, 3), localService(1, 3), localService(2)}
 	for _, first := range []int{2, 3} {
 		want := []*corev1.Node{&nodes[first], &nodes[5-first]}
 		owned := map[types.UID]*api.NektarAddressLease{}
@@ -85,7 +57,7 @@ func TestOneSpareHandoff(t *testing.T) {
 			}}
 		}
 		for range 4 {
-			retire, need := nextStep(want, owned, services)
+			retire, need := nextStep(want, owned, rows)
 			if retire != nil {
 				if owned[nodes[3].UID] == nil {
 					t.Fatal("retired a live path before its successor")

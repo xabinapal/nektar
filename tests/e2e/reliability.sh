@@ -349,7 +349,7 @@ endpoint=$(system get pod connect -o jsonpath='{.status.podIP}')
 protected=$(kubectl get pods -A -o json | jq -c '
     ["nektar-control-plane", (.items[]|select(.metadata.name=="echo" or .metadata.name=="connect")|.spec.nodeName),
      ([.items[]|select(.metadata.labels["k8s-app"]=="kube-dns")|.spec.nodeName][0])] | unique')
-kubectl create --dry-run=client -f dev/scenarios/gateway.yaml -o json | jq --argjson names "$protected" '
+echo "$gateway" | jq --argjson names "$protected" '
     .spec.placement.replicas=4 |
     .spec.placement.nodeSelector.matchExpressions=[{key:"kubernetes.io/hostname",operator:"NotIn",values:$names}]' |
     kubectl create -f -

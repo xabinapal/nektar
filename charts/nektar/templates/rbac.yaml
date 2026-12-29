@@ -67,7 +67,7 @@ roleRef:
   name: {{ $.Release.Name }}-{{ $component }}
 subjects:
   - kind: ServiceAccount
-    namespace: {{ $.Release.Namespace }}
+    namespace: {{ $.Release.Namespace | quote }}
     name: {{ $.Release.Name }}-{{ $component }}
 {{- end }}
 ---
@@ -93,5 +93,30 @@ roleRef:
   name: {{ .Release.Name }}-election
 subjects:
   - kind: ServiceAccount
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
+    name: {{ .Release.Name }}-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-cilium
+  namespace: {{ .Values.controller.ciliumNamespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [cilium-config]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-cilium
+  namespace: {{ .Values.controller.ciliumNamespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-cilium
+subjects:
+  - kind: ServiceAccount
+    namespace: {{ .Release.Namespace | quote }}
     name: {{ .Release.Name }}-controller

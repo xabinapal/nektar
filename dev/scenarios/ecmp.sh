@@ -28,44 +28,6 @@ withdrawn() {
         router ip -j route show exact "$vip/32" | jq -e 'length == 0' >/dev/null
 }
 
-traffic() (
-    # Ignore BGP keepalives. Match requests and replies by protocol and client port.
-    capture=$(mktemp .local/traffic.XXXXXX)
-    trap 'rm -f "$capture"' EXIT
-    router timeout -s INT 5 tcpdump -pnlt -i any \
-        "host $vip and port 8080 and (udp or tcp[tcpflags] & tcp-syn != 0)" >"$capture" 2>&1 &
-    pid=$!
-    wait_for grep -q 'listening on any' "$capture"
-    docker exec nektar-client sh -ec '
-        for i in $(seq 1 32); do
-            curl -fsS --max-time 2 "http://$1:8080/hostname" | grep -Fxq echo
-            printf hostname | socat -t 2 - "UDP4:$1:8080,readbytes=4" | grep -Fxq echo
-        done
-    ' sh "$vip"
-    wait "$pid"
-    awk -v paths="$1" '
-        /^gre[12] / {
-            proto = ($7 == "UDP," ? "udp" : "tcp")
-            if ($2 == "Out") {
-                sent[proto, $4 ":"] = $1
-            } else {
-                if (sent[proto, $6] != $1) exit 1
-                replies[proto, $1]++
-            }
-        }
-        END {
-            split("tcp udp", protocols)
-            for (i = 1; i <= 2; i++) {
-                p = protocols[i]
-                a = replies[p, "gre1"] + 0
-                b = replies[p, "gre2"] + 0
-                print p, "replies on gre1", a, "gre2", b
-                if (a + b != 32 || b == 0 || (a > 0) != (paths == 2)) exit 1
-            }
-        }
-    ' "$capture"
-)
-
 wait_for advertised 4
 wait_for coverage 2 4
 isolation 2

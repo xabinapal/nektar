@@ -12,7 +12,7 @@ spec:
     listKind: NektarGatewayList
     plural: nektargateways
     singular: nektargateway
-  scope: Namespaced
+  scope: Cluster
   versions:
   - additionalPrinterColumns:
     - jsonPath: .status.desired
@@ -51,44 +51,49 @@ spec:
             properties:
               aws:
                 properties:
-                  insidePool:
-                    default: 169.254.0.0/16
-                    description: InsidePool optionally restricts peer allocation to
-                      a dedicated range.
-                    maxLength: 18
-                    type: string
-                    x-kubernetes-validations:
-                    - message: use an aligned IPv4 link-local pool with at least two
-                        /29s
-                      rule: isCIDR(self) && cidr('169.254.0.0/16').containsCIDR(cidr(self))
-                        && cidr(self).prefixLength() <= 28 && cidr(self) == cidr(self).masked()
-                  routeTables:
-                    description: RouteTables applies to each managed Connect attachment.
-                      Omit to observe AWS defaults.
+                  transitGatewayConnect:
                     properties:
-                      association:
-                        pattern: ^tgw-rtb-[0-9a-f]{17}$
+                      insidePool:
+                        default: 169.254.0.0/16
+                        description: InsidePool optionally restricts peer allocation
+                          to a dedicated range.
+                        maxLength: 18
                         type: string
-                      propagation:
-                        items:
-                          pattern: ^tgw-rtb-[0-9a-f]{17}$
-                          type: string
-                        minItems: 1
-                        type: array
-                        x-kubernetes-list-type: set
+                        x-kubernetes-validations:
+                        - message: use an aligned IPv4 link-local pool with at least
+                            two /29s
+                          rule: isCIDR(self) && cidr('169.254.0.0/16').containsCIDR(cidr(self))
+                            && cidr(self).prefixLength() <= 28 && cidr(self) == cidr(self).masked()
+                      routeTables:
+                        description: RouteTables applies to each managed Connect attachment.
+                          Omit to observe AWS defaults.
+                        properties:
+                          association:
+                            pattern: ^tgw-rtb-[0-9a-f]{17}$
+                            type: string
+                          propagation:
+                            items:
+                              pattern: ^tgw-rtb-[0-9a-f]{17}$
+                              type: string
+                            minItems: 1
+                            type: array
+                            x-kubernetes-list-type: set
+                        required:
+                        - association
+                        - propagation
+                        type: object
+                      transitGatewayID:
+                        pattern: ^tgw-[0-9a-f]{17}$
+                        type: string
+                      transportAttachmentID:
+                        pattern: ^tgw-attach-[0-9a-f]{17}$
+                        type: string
                     required:
-                    - association
-                    - propagation
+                    - transitGatewayID
+                    - transportAttachmentID
                     type: object
-                  transitGatewayID:
-                    pattern: ^tgw-[0-9a-f]{17}$
-                    type: string
-                  transportAttachmentID:
-                    pattern: ^tgw-attach-[0-9a-f]{17}$
-                    type: string
                 required:
-                - transitGatewayID
-                - transportAttachmentID
+                - transitGatewayConnect
                 type: object
                 x-kubernetes-validations:
                 - message: attachment identity is immutable
@@ -201,9 +206,27 @@ spec:
                   rule: self.all(c, isCIDR(c) && cidr(c).ip().family() == 4 && cidr(c).prefixLength()
                     > 0 && cidr(c) == cidr(c).masked())
               services:
-                description: Services opts in to publication of LoadBalancer IPv4
-                  addresses in this namespace.
+                description: Services selects IPv4 addresses to advertise. Omit it
+                  to publish no routes.
                 properties:
+                  addresses:
+                    items:
+                      enum:
+                      - ClusterIP
+                      - LoadBalancerIP
+                      type: string
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
+                  namespaces:
+                    description: Namespaces authorizes Services in exactly these namespaces.
+                    items:
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
                   selector:
                     description: |-
                       A label selector is a label query over a set of resources. The result of matchLabels and
@@ -254,6 +277,13 @@ spec:
                     type: object
                     x-kubernetes-map-type: atomic
                     x-kubernetes-validations:
+                    - message: Service name and namespace labels are reserved
+                      rule: '!has(self.matchLabels) || !(''io.kubernetes.service.name''
+                        in self.matchLabels || ''io.kubernetes.service.namespace''
+                        in self.matchLabels)'
+                    - message: Service name and namespace expressions are reserved
+                      rule: '!has(self.matchExpressions) || self.matchExpressions.all(e,
+                        !(e.key in [''io.kubernetes.service.name'',''io.kubernetes.service.namespace'']))'
                     - message: provide at least one Service match label
                       rule: has(self.matchLabels) && size(self.matchLabels) > 0
                     - message: use In or NotIn with values, or Exists or DoesNotExist
@@ -263,6 +293,8 @@ spec:
                         > 0 : e.operator in [''Exists'',''DoesNotExist''] && (!has(e.values)
                         || size(e.values) == 0))'
                 required:
+                - addresses
+                - namespaces
                 - selector
                 type: object
             required:
@@ -416,6 +448,11 @@ spec:
               services:
                 items:
                   properties:
+                    addressType:
+                      enum:
+                      - ClusterIP
+                      - LoadBalancerIP
+                      type: string
                     configuredPaths:
                       description: |-
                         ConfiguredPaths counts eligible peers with a live session and an active
@@ -433,20 +470,26 @@ spec:
                       type: array
                     name:
                       type: string
+                    namespace:
+                      type: string
                     policy:
                       type: string
                     reason:
                       type: string
                   required:
+                  - addressType
                   - configuredPaths
                   - eligible
                   - name
+                  - namespace
                   - policy
                   - reason
                   type: object
                 type: array
                 x-kubernetes-list-map-keys:
+                - namespace
                 - name
+                - addressType
                 x-kubernetes-list-type: map
               unavailableNodes:
                 description: UnavailableNodes retain their reservations independently

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,7 +80,7 @@ func TestAttachmentRecoveryRequiresFullIdentity(t *testing.T) {
 	c := Client{cluster: "cluster"}
 	g := &api.NektarGateway{}
 	g.UID = "gateway"
-	g.Spec.AWS = api.GatewayAWS{TransitGatewayID: "tgw", TransportAttachmentID: "vpc"}
+	g.Spec.AWS.TransitGatewayConnect = api.TransitGatewayConnect{TransitGatewayID: "tgw", TransportAttachmentID: "vpc"}
 	g.Status.Attachments = []api.AttachmentStatus{{Token: "one"}, {Token: "two"}}
 	a := types.TransitGatewayConnect{
 		TransitGatewayAttachmentId: aws.String("attachment"), TransitGatewayId: aws.String("tgw"),
@@ -119,7 +118,7 @@ func TestAttachmentRecoveryRequiresFullIdentity(t *testing.T) {
 func TestPeerRecoveryRequiresFullIdentity(t *testing.T) {
 	c := Client{cluster: "cluster"}
 	g := &api.NektarGateway{}
-	g.Name, g.Namespace, g.UID = "gateway", "default", "uid"
+	g.Name, g.UID = "gateway", "uid"
 	l := &api.NektarAddressLease{Spec: api.AddressLeaseSpec{
 		ConnectAttachmentID: "attachment", InsideCIDR: "169.254.100.0/29", LocalASN: 65010,
 		ApplianceOuterAddress: "10.0.0.1", NodeRef: api.NodeReference{UID: "node"}, AssignmentGeneration: 2,
@@ -133,7 +132,7 @@ func TestPeerRecoveryRequiresFullIdentity(t *testing.T) {
 			BgpConfigurations: []types.TransitGatewayAttachmentBgpConfiguration{{PeerAsn: aws.Int64(65010), TransitGatewayAsn: aws.Int64(64512)}},
 		},
 	}
-	checkTags(t, p.Tags, "uid", "assignment", "default/gateway/node/2")
+	checkTags(t, p.Tags, "uid", "assignment", "lease")
 	i := Inventory{ASN: 64512, cidrs: []netip.Prefix{netip.MustParsePrefix("10.1.0.0/24")}, peers: []types.TransitGatewayConnectPeer{p}}
 	if match, err := c.Peer(&i, g, l); err != nil || match == nil {
 		t.Fatalf("could not recover peer: %v", err)
@@ -161,25 +160,6 @@ func TestPeerRecoveryRequiresFullIdentity(t *testing.T) {
 	l.UID = "lease"
 	c.cluster = "foreign"
 	conflict()
-}
-
-func TestAssignmentTagLimit(t *testing.T) {
-	c := Client{cluster: "cluster"}
-	g := &api.NektarGateway{}
-	g.Namespace = "default"
-	g.Name = strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 17)
-	l := &api.NektarAddressLease{}
-	l.Spec.NodeRef.UID = "01234567-89ab-cdef-0123-456789abcdef"
-	l.Spec.AssignmentGeneration = 1
-	want := "default/" + g.Name + "/" + string(l.Spec.NodeRef.UID) + "/1"
-	if got := tag(c.tags(g, l, ""), "assignment"); len(got) != 256 || got != want {
-		t.Fatalf("changed valid tag %q", got)
-	}
-	g.Name += "b"
-	tags := c.tags(g, l, "")
-	if got := tag(tags, "assignment"); len(got) > 256 || !strings.HasPrefix(got, "sha256:") || !matches(tags, c.tags(g, l, "")) {
-		t.Fatalf("unstable or oversized tag %q", got)
-	}
 }
 
 func TestRejection(t *testing.T) {

@@ -23,7 +23,7 @@ func tag(tags []types.Tag, name string) string {
 }
 
 // Assignment uses the two neighbors returned by EC2, independent of their order.
-func (peer *Peer) Assignment(g *api.NektarGateway, n *corev1.Node, generation int64) (api.TunnelSpec, error) {
+func (peer *Peer) Assignment(g *api.NektarGateway, n *corev1.Node, lease api.AddressLeaseSpec) (api.TunnelSpec, error) {
 	p := peer.raw
 	var spec api.TunnelSpec
 	c := p.ConnectPeerConfiguration
@@ -55,9 +55,9 @@ func (peer *Peer) Assignment(g *api.NektarGateway, n *corev1.Node, generation in
 	return api.TunnelSpec{
 		DesiredState:         "Present",
 		ReturnCIDRs:          g.Spec.ReturnCIDRs,
-		GatewayRef:           api.GatewayReference{Namespace: g.Namespace, Name: g.Name, UID: g.UID},
-		NodeRef:              api.NodeReference{Name: n.Name, UID: n.UID},
-		AssignmentGeneration: generation,
+		GatewayRef:           lease.GatewayRef,
+		NodeRef:              lease.NodeRef,
+		AssignmentGeneration: lease.AssignmentGeneration,
 		AWS:                  api.TunnelAWS{ConnectAttachmentID: aws.ToString(p.TransitGatewayAttachmentId), ConnectPeerID: aws.ToString(p.TransitGatewayConnectPeerId), ApplianceOuterAddress: local, TransitGatewayOuterAddress: outer.String()},
 		GRE:                  api.TunnelGRE{InsideCIDR: inside.String(), LocalAddress: first.String(), RemoteAddresses: neighbors},
 		BGP:                  api.TunnelBGP{LocalASN: g.Spec.BGP.LocalASN, RemoteASN: api.ASN(remoteASN)},

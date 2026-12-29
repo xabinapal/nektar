@@ -13,7 +13,7 @@ const module = "github.com/dvzrio/nektar/"
 func TestImportBoundaries(t *testing.T) {
 	production := []string{"simulator", "github.com/osrg/gobgp"}
 	aws := []string{"github.com/aws/aws-sdk-go", "github.com/aws/aws-sdk-go-v2", "github.com/aws/smithy-go"}
-	controller := []string{"internal/controller", "internal/allocator", "internal/aws/tgwconnect"}
+	controller := []string{"internal/controller", "internal/allocator", "internal/aws/tgwconnect", "internal/cilium"}
 	host := []string{"internal/agent", "github.com/vishvananda/netlink"}
 	for _, arch := range []string{"amd64", "arm64"} {
 		t.Run(arch, func(t *testing.T) {
@@ -38,6 +38,9 @@ func TestImportBoundaries(t *testing.T) {
 					check(direct, pkg, aws)
 				}
 			}
+			check(deps, "internal/services", slices.Concat(aws, host, controller))
+			check(deps, "internal/cilium", slices.Concat(aws, host, []string{"internal/controller", "internal/aws/tgwconnect"}))
+			check(direct, "internal/controller", []string{"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"})
 			check(deps, "cmd/controller", slices.Concat(production, host))
 			check(deps, "cmd/agent", slices.Concat(production, aws, controller))
 		})

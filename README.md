@@ -5,8 +5,9 @@ on private networks reach Kubernetes Services by IP without a dedicated load
 balancer for each Service.
 
 Route a block of Service IPs to Transit Gateway from each client VPC. Nektar
-manages the Connect attachments, peers and GRE tunnels. When you publish a
-Service with a Kubernetes label, Cilium advertises its IP. Transit Gateway
+manages the Connect attachments, peers and GRE tunnels. Each cluster-wide
+gateway selects namespaces, Service labels and address types. Cilium advertises
+the selected cluster IPs or load balancer ingress IPs. Transit Gateway
 can then distribute new connections across the gateway nodes using equal-cost
 multipath routing (ECMP).
 

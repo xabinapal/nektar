@@ -48,10 +48,38 @@ func TestObserveTables(t *testing.T) {
 		}))
 		c := newClient(aws.Config{Region: "eu-west-1", BaseEndpoint: aws.String(srv.URL), Credentials: aws.AnonymousCredentials{}}, "cluster", 15*time.Second)
 		ref := api.AttachmentStatus{ID: "owned"}
-		stable, err := c.ObserveTables(t.Context(), "tgw", &ref)
-		srv.Close()
-		if err != nil || stable != tc.stable || ref.Association != "return" || !slices.Equal(ref.Propagation, []string{"prod", "shared"}) {
-			t.Fatalf("%+v: stable=%v ref=%+v err=%v", tc, stable, ref, err)
+		t.Cleanup(srv.Close)
+		stable, err := c.ObserveAssociation(t.Context(), "tgw", &ref)
+		if err != nil || stable != (tc.association == "associated") || (ref.Association == "return") != stable {
+			t.Fatalf("%+v: association stable=%v ref=%+v err=%v", tc, stable, ref, err)
+		}
+		if !stable {
+			continue
+		}
+		stable, err = c.ObservePropagation(t.Context(), &ref, nil)
+		if err != nil || stable != tc.stable || slices.Equal(ref.Propagation, []string{"prod", "shared"}) != stable {
+			t.Fatalf("%+v: propagation stable=%v ref=%+v err=%v", tc, stable, ref, err)
+		}
+	}
+}
+
+func TestIncompletePropagation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("NextToken") != "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = fmt.Fprint(w, `<GetTransitGatewayAttachmentPropagationsResponse><nextToken>second</nextToken>
+<transitGatewayAttachmentPropagations><item><transitGatewayRouteTableId>shared</transitGatewayRouteTableId>
+<state>enabled</state></item></transitGatewayAttachmentPropagations></GetTransitGatewayAttachmentPropagationsResponse>`)
+	}))
+	defer srv.Close()
+	c := newClient(aws.Config{Region: "eu-west-1", BaseEndpoint: aws.String(srv.URL), Credentials: aws.AnonymousCredentials{}}, "cluster", time.Second)
+	for _, allowed := range [][]string{{"prod"}, {"prod", "shared"}} {
+		ref := api.AttachmentStatus{ID: "owned", Propagation: allowed}
+		stable, err := c.ObservePropagation(t.Context(), &ref, &api.RouteTables{Propagation: allowed})
+		if err == nil || stable || slices.Equal(ref.Propagation, allowed) != slices.Contains(allowed, "shared") {
+			t.Fatalf("allowed %v, retained %v: %v", allowed, ref.Propagation, err)
 		}
 	}
 }

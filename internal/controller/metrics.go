@@ -12,38 +12,38 @@ import (
 
 var (
 	requests = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "nektar_ec2_operations_total", Help: "EC2 SDK operations before internal retries."}, []string{"operation"})
-	paths    = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "nektar_gateway_min_configured_paths", Help: "Fewest configured paths across selected Services. Absent when unknown."}, []string{"namespace", "gateway"})
-	blocked  = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "nektar_gateway_blocked", Help: "Gateway cannot make progress on its current assignments."}, []string{"namespace", "gateway"})
+	paths    = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "nektar_gateway_min_configured_paths", Help: "Fewest configured paths across selected Services. Absent when unknown."}, []string{"gateway"})
+	blocked  = prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "nektar_gateway_blocked", Help: "Gateway cannot make progress on its current assignments."}, []string{"gateway"})
 	recovery = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "nektar_assignment_recovery_seconds", Help: "Time from unresolved assignments to resolution, including replacement.", Buckets: []float64{1, 5, 10, 30, 60, 120, 300, 600}})
 )
 
 func init() { metrics.Registry.MustRegister(requests, paths, blocked, recovery) }
 
-func forgetMetrics(namespace, name string) {
-	paths.DeleteLabelValues(namespace, name)
-	blocked.DeleteLabelValues(namespace, name)
+func forgetMetrics(name string) {
+	paths.DeleteLabelValues(name)
+	blocked.DeleteLabelValues(name)
 }
 
 func observeGateway(g *api.NektarGateway, c metav1.Condition, before api.GatewayStatus) {
-	b := blocked.WithLabelValues(g.Namespace, g.Name)
+	b := blocked.WithLabelValues(g.Name)
 	b.Set(0)
 	if c.Status != metav1.ConditionTrue {
 		if c.Reason != "Progressing" {
 			b.Set(1)
 		}
-		paths.DeleteLabelValues(g.Namespace, g.Name)
+		paths.DeleteLabelValues(g.Name)
 		return
 	}
 	if prev := meta.FindStatusCondition(before.Conditions, c.Type); prev != nil && prev.Status != metav1.ConditionTrue {
 		recovery.Observe(time.Since(prev.LastTransitionTime.Time).Seconds())
 	}
 	if len(g.Status.Services) == 0 {
-		paths.DeleteLabelValues(g.Namespace, g.Name)
+		paths.DeleteLabelValues(g.Name)
 		return
 	}
 	count := g.Status.Services[0].ConfiguredPaths
 	for _, s := range g.Status.Services {
 		count = min(count, s.ConfiguredPaths)
 	}
-	paths.WithLabelValues(g.Namespace, g.Name).Set(float64(count))
+	paths.WithLabelValues(g.Name).Set(float64(count))
 }

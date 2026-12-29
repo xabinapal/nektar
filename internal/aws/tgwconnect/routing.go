@@ -16,7 +16,7 @@ import (
 var ErrRouteTables = errors.New("invalid transit gateway routing")
 
 // Validate before creating an attachment or changing any routing relationship.
-func (c *Client) ValidateTables(ctx context.Context, spec api.GatewayAWS) error {
+func (c *Client) ValidateTables(ctx context.Context, spec api.TransitGatewayConnect) error {
 	if spec.RouteTables == nil {
 		return nil
 	}
@@ -43,9 +43,8 @@ func (c *Client) ValidateTables(ctx context.Context, spec api.GatewayAWS) error 
 	return nil
 }
 
-// Observe the effective association and every propagation, including defaults.
 // An in-flight change must settle before another write or publication.
-func (c *Client) ObserveTables(ctx context.Context, tgw string, ref *api.AttachmentStatus) (bool, error) {
+func (c *Client) ObserveAssociation(ctx context.Context, tgw string, ref *api.AttachmentStatus) (bool, error) {
 	out, err := c.ec2.DescribeTransitGatewayAttachments(ctx, &ec2.DescribeTransitGatewayAttachmentsInput{
 		TransitGatewayAttachmentIds: []string{ref.ID},
 	})
@@ -65,7 +64,16 @@ func (c *Client) ObserveTables(ctx context.Context, tgw string, ref *api.Attachm
 		association = aws.ToString(v.TransitGatewayRouteTableId)
 		stable = stable && v.State == "associated" && association != ""
 	}
+	ref.Association = association
+	if !stable {
+		ref.Association = ""
+	}
+	return stable, nil
+}
+
+func (c *Client) ObservePropagation(ctx context.Context, ref *api.AttachmentStatus, want *api.RouteTables) (bool, error) {
 	var propagation []string
+	stable := true
 	pages := ec2.NewGetTransitGatewayAttachmentPropagationsPaginator(c.ec2, &ec2.GetTransitGatewayAttachmentPropagationsInput{
 		TransitGatewayAttachmentId: &ref.ID,
 	})
@@ -80,11 +88,19 @@ func (c *Client) ObserveTables(ctx context.Context, tgw string, ref *api.Attachm
 			}
 			id := aws.ToString(p.TransitGatewayRouteTableId)
 			stable = stable && p.State == "enabled" && id != ""
+			// A later page may fail. Invalidate proven drift immediately,
+			// without treating an incomplete list as the desired state.
+			if !stable || want != nil && !slices.Contains(want.Propagation, id) {
+				ref.Propagation = nil
+			}
 			propagation = append(propagation, id)
 		}
 	}
+	if !stable {
+		propagation = nil
+	}
 	slices.Sort(propagation)
-	ref.Association, ref.Propagation = association, propagation
+	ref.Propagation = propagation
 	return stable, nil
 }
 

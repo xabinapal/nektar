@@ -1,4 +1,6 @@
 kubeProxyReplacement: true
+bpf:
+  lbExternalClusterIP: true
 bgpControlPlane:
   enabled: true
 # The link-local GRE subnet alone does not trigger device discovery.
