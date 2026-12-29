@@ -26,6 +26,59 @@ var metricsClient = http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
+// An instance is identified by its lease, independently of sibling order
+// and local ASN. A duplicate is ambiguous, including a sibling that uses
+// one of the requested neighbor addresses. Removal checks just the name.
+func instance(u *unstructured.Unstructured, section, name string, neighbors ...string) (object, bool) {
+	raw, _, _ := unstructured.NestedFieldNoCopy(u.Object, section, "bgpInstances")
+	list, _ := raw.([]any)
+	var found object
+	for _, item := range list {
+		v, _ := item.(object)
+		if v["name"] != name {
+			peers, _ := v["peers"].([]any)
+			for _, raw := range peers {
+				peer, _ := raw.(object)
+				ip, _ := peer["peerAddress"].(string)
+				if slices.Contains(neighbors, ip) {
+					return nil, true
+				}
+			}
+			continue
+		}
+		if found != nil {
+			return nil, true
+		}
+		found = v
+	}
+	return found, found != nil
+}
+
+// Check the effective configuration, including node overrides, separately
+// from the last session state. Peer order is not significant.
+func effective(u *unstructured.Unstructured, l *api.NektarAddressLease, t *api.NektarTunnel) bool {
+	actual, _ := instance(u, "spec", bgpName(l), t.Spec.GRE.RemoteAddresses...)
+	if actual["localASN"] != int64(t.Spec.BGP.LocalASN) || actual["localPort"] != nil {
+		return false
+	}
+	peers, _ := actual["peers"].([]any)
+	if len(peers) != 2 {
+		return false
+	}
+	for _, expected := range instanceSpec(l, t)["peers"].([]any) {
+		want := expected.(object)
+		if !slices.ContainsFunc(peers, func(raw any) bool {
+			p, _ := raw.(object)
+			ref, _ := p["peerConfigRef"].(object)
+			return p["name"] == want["name"] && p["peerAddress"] == want["peerAddress"] && p["peerASN"] == want["peerASN"] &&
+				ref["name"] == bgpName(l) && (p["localAddress"] == nil || p["localAddress"] == t.Spec.GRE.LocalAddress)
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
 // Cilium reports per-neighbor counts, not the list of prefixes. Never infer
 // two paths from the two neighbors on the same Connect peer.
 func observe(u *unstructured.Unstructured, l *api.NektarAddressLease, t *api.NektarTunnel, expected int32) api.BGPStatus {
@@ -33,20 +86,27 @@ func observe(u *unstructured.Unstructured, l *api.NektarAddressLease, t *api.Nek
 	if u == nil {
 		return result
 	}
-	instances, _, _ := unstructured.NestedSlice(u.Object, "status", "bgpInstances")
-	if len(instances) != 1 {
+	member, _ := instance(u, "status", bgpName(l), t.Spec.GRE.RemoteAddresses...)
+	if member["localASN"] != int64(t.Spec.BGP.LocalASN) {
 		return result
 	}
-	instance, _ := instances[0].(object)
-	if instance["name"] != bgpName(l) || instance["localASN"] != int64(t.Spec.BGP.LocalASN) {
+	peers, _ := member["peers"].([]any)
+	if len(peers) > 2 {
 		return result
 	}
-	peers, _, _ := unstructured.NestedSlice(instance, "peers")
 	matched := 0
 	for i, ip := range t.Spec.GRE.RemoteAddresses {
+		seen := false
 		for _, item := range peers {
 			p, _ := item.(object)
-			if p["peerAddress"] != ip || p["name"] != fmt.Sprintf("a%d", i+1) || p["peerASN"] != int64(t.Spec.BGP.RemoteASN) || p["peeringState"] != "established" {
+			if p["name"] != fmt.Sprintf("a%d", i+1) {
+				continue
+			}
+			if seen {
+				return api.BGPStatus{Node: l.Spec.NodeRef.Name, ExpectedIPv4: expected}
+			}
+			seen = true
+			if p["peerAddress"] != ip || p["peerASN"] != int64(t.Spec.BGP.RemoteASN) || p["peeringState"] != "established" {
 				continue
 			}
 			result.Established = append(result.Established, ip)
@@ -58,7 +118,6 @@ func observe(u *unstructured.Unstructured, l *api.NektarAddressLease, t *api.Nek
 					break
 				}
 			}
-			break
 		}
 	}
 	result.RoutesMatched = matched > 0 && matched == len(result.Established)

@@ -163,8 +163,7 @@ func (r Client) Advertise(ctx context.Context, intent *api.GatewayServices, l *a
 	if current != nil {
 		u = current.source
 	}
-	_, err = r.writeConfig(ctx, l, advertisement, u, spec, map[string]string{checkpoint: data})
-	return err
+	return r.writeConfig(ctx, l, advertisement, u, spec, map[string]string{checkpoint: data})
 }
 
 func (r Client) Unpublish(ctx context.Context, l *api.NektarAddressLease) error {

@@ -3,7 +3,6 @@ package cilium
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 
 	corev1 "k8s.io/api/core/v1"
@@ -13,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
@@ -33,13 +33,14 @@ var (
 )
 
 type Client struct {
-	Reader client.Reader
-	Writer client.Writer
+	ClusterUID types.UID
+	Reader     client.Reader
+	Writer     client.Writer
 }
 
 // Selectors holds the cluster-wide selector snapshot for a single pass.
 type Selectors struct {
-	configs unstructured.UnstructuredList
+	configs, nodes unstructured.UnstructuredList
 }
 
 // Keep the Cilium v2 wire format at the Kubernetes API boundary.
@@ -69,28 +70,28 @@ func (r Client) ownedConfig(ctx context.Context, l *api.NektarAddressLease, kind
 	return u, nil
 }
 
-func (r Client) ensureConfig(ctx context.Context, l *api.NektarAddressLease, kind string, spec object) (*unstructured.Unstructured, error) {
+func (r Client) ensureConfig(ctx context.Context, l *api.NektarAddressLease, kind string, spec object) error {
 	u, err := r.ownedConfig(ctx, l, kind)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	return r.writeConfig(ctx, l, kind, u, spec, nil)
 }
 
-func (r Client) writeConfig(ctx context.Context, l *api.NektarAddressLease, kind string, u *unstructured.Unstructured, spec object, annotations map[string]string) (*unstructured.Unstructured, error) {
+func (r Client) writeConfig(ctx context.Context, l *api.NektarAddressLease, kind string, u *unstructured.Unstructured, spec object, annotations map[string]string) error {
 	if u == nil {
 		u = resource(kind, bgpName(l))
 		u.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(l, api.GroupVersion.WithKind("NektarAddressLease"))})
 		u.SetLabels(map[string]string{leaseLabel: string(l.UID)})
 		u.SetAnnotations(annotations)
 		u.Object["spec"] = spec
-		return u, r.Writer.Create(ctx, u)
+		return r.Writer.Create(ctx, u)
 	}
 	if u.GetDeletionTimestamp() != nil {
-		return nil, ErrPending
+		return ErrPending
 	}
 	if u.GetLabels()[leaseLabel] != string(l.UID) {
-		return nil, ErrConflict
+		return ErrConflict
 	}
 	changed := !reflect.DeepEqual(u.Object["spec"], spec)
 	for key, value := range annotations {
@@ -106,9 +107,9 @@ func (r Client) writeConfig(ctx context.Context, l *api.NektarAddressLease, kind
 	}
 	if changed {
 		u.Object["spec"] = spec
-		return u, r.Writer.Update(ctx, u)
+		return r.Writer.Update(ctx, u)
 	}
-	return u, nil
+	return nil
 }
 
 func (r Client) deleteConfig(ctx context.Context, l *api.NektarAddressLease, kind string) error {
@@ -129,30 +130,68 @@ func (r Client) deleteOwned(ctx context.Context, u *unstructured.Unstructured) e
 	return ErrPending
 }
 
-func (r Client) checkSelectors(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, snapshot *Selectors) error {
-	configs := &snapshot.configs
+// Cilium selects CiliumNodes. A unique Kubernetes hostname alone is
+// insufficient while the two objects disagree or labels are being copied.
+func (s *Selectors) nodeLabels(ctx context.Context, reader client.Reader, n *corev1.Node) (labels.Set, error) {
 	host := n.Labels[corev1.LabelHostname]
 	if host == "" {
-		return ErrConflict
+		return nil, ErrConflict
 	}
 	var matches corev1.NodeList
-	if err := r.Reader.List(ctx, &matches, client.MatchingLabels{corev1.LabelHostname: host}); err != nil {
-		return err
+	if err := reader.List(ctx, &matches, client.MatchingLabels{corev1.LabelHostname: host}); err != nil {
+		return nil, err
 	}
 	if len(matches.Items) != 1 || matches.Items[0].UID != n.UID {
+		return nil, ErrConflict
+	}
+	if s.configs.GetKind() == "" {
+		// A failed list must never leave a partial snapshot for another lease.
+		var next Selectors
+		next.nodes.SetGroupVersionKind(schema.GroupVersionKind{Group: "cilium.io", Version: "v2", Kind: "CiliumNodeList"})
+		next.configs.SetGroupVersionKind(schema.GroupVersionKind{Group: "cilium.io", Version: "v2", Kind: clusterConfig + "List"})
+		if err := reader.List(ctx, &next.nodes); err != nil {
+			return nil, err
+		}
+		if err := reader.List(ctx, &next.configs); err != nil {
+			return nil, err
+		}
+		*s = next
+	}
+	var result labels.Set
+	for i := range s.nodes.Items {
+		cn := &s.nodes.Items[i]
+		current := cn.GetLabels()
+		if current[corev1.LabelHostname] != host {
+			continue
+		}
+		if cn.GetName() != n.Name || cn.GetDeletionTimestamp() != nil || result != nil {
+			return nil, ErrConflict
+		}
+		for _, ref := range cn.GetOwnerReferences() {
+			if ref.Kind == "Node" && ref.APIVersion == "v1" && ref.UID != n.UID {
+				return nil, ErrConflict
+			}
+		}
+		result = current
+	}
+	if result == nil {
+		return nil, ErrConflict
+	}
+	return result, nil
+}
+
+func (r Client) checkSelectors(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, snapshot *Selectors) error {
+	if n.Name != l.Spec.NodeRef.Name || n.UID != l.Spec.NodeRef.UID {
 		return ErrConflict
 	}
-	// Each managed selector targets a distinct, verified hostname. Other
-	// nodes can share the same cluster-wide snapshot for this pass.
-	if configs.GetKind() == "" {
-		configs.SetGroupVersionKind(schema.GroupVersionKind{Group: "cilium.io", Version: "v2", Kind: clusterConfig + "List"})
-		if err := r.Reader.List(ctx, configs); err != nil {
-			return err
-		}
+	actual, err := snapshot.nodeLabels(ctx, r.Reader, n)
+	if err != nil {
+		return err
 	}
+	configs := &snapshot.configs
 	for i := range configs.Items {
 		other := &configs.Items[i]
-		if other.GetName() == bgpName(l) && metav1.IsControlledBy(other, l) {
+		if other.GetName() == nodeName(l) {
 			continue
 		}
 		raw, _, err := unstructured.NestedMap(other.Object, "spec", "nodeSelector")
@@ -166,7 +205,7 @@ func (r Client) checkSelectors(ctx context.Context, n *corev1.Node, l *api.Nekta
 			}
 		}
 		match, err := metav1.LabelSelectorAsSelector(&selector)
-		if err != nil || match.Matches(labels.Set(n.Labels)) {
+		if err != nil || match.Matches(actual) {
 			return ErrConflict
 		}
 	}
@@ -192,15 +231,6 @@ func peerSpec(l *api.NektarAddressLease, device string) object {
 	}
 }
 
-func clusterSpec(l *api.NektarAddressLease, host string, t *api.NektarTunnel) object {
-	var peers []any
-	for i, ip := range t.Spec.GRE.RemoteAddresses {
-		peers = append(peers, object{"name": fmt.Sprintf("a%d", i+1), "peerASN": int64(t.Spec.BGP.RemoteASN), "peerAddress": ip, "peerConfigRef": object{"name": bgpName(l)}})
-	}
-	return object{"nodeSelector": object{"matchLabels": object{corev1.LabelHostname: host}},
-		"bgpInstances": []any{object{"name": bgpName(l), "localASN": int64(t.Spec.BGP.LocalASN), "peers": peers}}}
-}
-
 func (r Client) nodeBGP(ctx context.Context, node string) (*unstructured.Unstructured, error) {
 	u := resource(nodeConfig, node)
 	err := r.Reader.Get(ctx, client.ObjectKey{Name: node}, u)
@@ -214,25 +244,48 @@ func (r Client) Configure(ctx context.Context, n *corev1.Node, l *api.NektarAddr
 	if err := r.checkSelectors(ctx, n, l, selectors); err != nil {
 		return api.BGPStatus{}, err
 	}
-	if _, err := r.ensureConfig(ctx, l, peerConfig, peerSpec(l, t.Status.Interface)); err != nil {
-		return api.BGPStatus{}, err
-	}
-	cfg, err := r.ensureConfig(ctx, l, clusterConfig, clusterSpec(l, n.Labels[corev1.LabelHostname], t))
+	m, err := r.members(ctx, l)
 	if err != nil {
 		return api.BGPStatus{}, err
 	}
-	u, err := r.nodeBGP(ctx, n.Name)
-	if err != nil {
+	if err := r.ensureConfig(ctx, l, peerConfig, peerSpec(l, t.Status.Interface)); err != nil {
 		return api.BGPStatus{}, err
 	}
-	if u != nil && !metav1.IsControlledBy(u, cfg) {
+	if err := r.change(ctx, m, l, n.Labels[corev1.LabelHostname], instanceSpec(l, t)); err != nil {
+		return api.BGPStatus{}, err
+	}
+	return r.observed(ctx, m.config, l, t, expected)
+}
+
+func (r Client) observed(ctx context.Context, cfg *unstructured.Unstructured, l *api.NektarAddressLease, t *api.NektarTunnel, expected int32) (api.BGPStatus, error) {
+	if !effective(cfg, l, t) {
 		return api.BGPStatus{}, ErrConflict
+	}
+	u, err := r.nodeBGP(ctx, l.Spec.NodeRef.Name)
+	if err != nil {
+		return api.BGPStatus{}, err
+	}
+	if u != nil {
+		if !metav1.IsControlledBy(u, cfg) || u.GetDeletionTimestamp() != nil {
+			return api.BGPStatus{}, ErrConflict
+		}
+		if _, present := instance(u, "spec", bgpName(l)); !present {
+			// A new member can lag its siblings. Ignore stale status until
+			// Cilium projects the requested instance.
+			u = nil
+		} else if !effective(u, l, t) {
+			return api.BGPStatus{}, ErrConflict
+		}
 	}
 	return observe(u, l, t, expected), nil
 }
 
-func (r Client) Remove(ctx context.Context, l *api.NektarAddressLease) error {
-	if err := r.deleteConfig(ctx, l, clusterConfig); err != nil {
+func (r Client) Remove(ctx context.Context, l *api.NektarAddressLease, lost bool) error {
+	m, err := r.members(ctx, l)
+	if err != nil {
+		return err
+	}
+	if err := r.change(ctx, m, l, "", nil); err != nil {
 		return err
 	}
 	u, err := r.nodeBGP(ctx, l.Spec.NodeRef.Name)
@@ -241,7 +294,9 @@ func (r Client) Remove(ctx context.Context, l *api.NektarAddressLease) error {
 	}
 	if u != nil {
 		owner := metav1.GetControllerOf(u)
-		if owner != nil && owner.Name == bgpName(l) {
+		_, desired := instance(u, "spec", bgpName(l))
+		_, applied := instance(u, "status", bgpName(l))
+		if (desired || applied) && (!lost || owner != nil && owner.Name == nodeName(l)) {
 			return ErrPending
 		}
 	}
@@ -272,16 +327,21 @@ func (r Client) HasSession(ctx context.Context, n *corev1.Node, l *api.NektarAdd
 	if err := r.checkSelectors(ctx, n, l, selectors); err != nil {
 		return false, err
 	}
-	cfg, err := r.ownedConfig(ctx, l, clusterConfig)
-	if err != nil || cfg == nil || cfg.GetDeletionTimestamp() != nil {
+	m, err := r.members(ctx, l)
+	if err != nil {
 		return false, err
 	}
-	u, err := r.nodeBGP(ctx, n.Name)
-	if err != nil || u == nil {
-		return false, err
-	}
-	if !metav1.IsControlledBy(u, cfg) {
+	spec, _, _ := unstructured.NestedMap(m.config.Object, "spec")
+	if !reflect.DeepEqual(spec["nodeSelector"], nodeSelector(n.Labels[corev1.LabelHostname])) {
 		return false, ErrConflict
 	}
-	return len(observe(u, l, t, 0).Established) > 0, nil
+	peer, err := r.ownedConfig(ctx, l, peerConfig)
+	if err != nil {
+		return false, err
+	}
+	if peer == nil || peer.GetDeletionTimestamp() != nil || !reflect.DeepEqual(peer.Object["spec"], peerSpec(l, t.Status.Interface)) {
+		return false, ErrConflict
+	}
+	status, err := r.observed(ctx, m.config, l, t, 0)
+	return len(status.Established) > 0, err
 }

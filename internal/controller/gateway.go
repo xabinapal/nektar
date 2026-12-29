@@ -21,6 +21,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -70,7 +71,7 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 		ciliumNamespace: os.Getenv("CILIUM_NAMESPACE"),
 		Client:          mgr.GetClient(), reader: mgr.GetAPIReader(),
 		cloud:   cloud,
-		bgp:     cilium.Client{Reader: mgr.GetAPIReader(), Writer: mgr.GetClient()},
+		bgp:     cilium.Client{ClusterUID: system.UID, Reader: mgr.GetAPIReader(), Writer: mgr.GetClient()},
 		backoff: flowcontrol.NewBackOffWithJitter(2*time.Second, 45*time.Second, 0.25),
 	}
 	if err := json.Unmarshal([]byte(os.Getenv("AGENT_NODE_SELECTOR")), &r.agentNodes); err != nil || len(r.agentNodes) == 0 {
@@ -101,7 +102,7 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 		return a.UID != b.UID || readyNode(a) != readyNode(b) || internalIP(a) != internalIP(b) ||
 			a.Spec.Unschedulable != b.Spec.Unschedulable || !reflect.DeepEqual(a.Labels, b.Labels)
 	}}
-	return ctrl.NewControllerManagedBy(mgr).
+	return ctrl.NewControllerManagedBy(mgr).WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		For(&api.NektarGateway{}, builder.WithPredicates(changes)).
 		Watches(&corev1.Node{}, affected, builder.WithPredicates(nodeChanges)).
 		Watches(&corev1.Service{}, affected).

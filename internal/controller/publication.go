@@ -175,5 +175,5 @@ func (r *reconciler) withdraw(ctx context.Context, l *api.NektarAddressLease, lo
 			return err
 		}
 	}
-	return r.bgp.Remove(ctx, l)
+	return r.bgp.Remove(ctx, l, lost)
 }

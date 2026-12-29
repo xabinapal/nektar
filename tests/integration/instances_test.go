@@ -1,0 +1,214 @@
+package integration_test
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	core "k8s.io/api/core/v1"
+	ext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/dvzrio/nektar/api/v1alpha1"
+	"github.com/dvzrio/nektar/internal/cilium"
+)
+
+// envtest supplies identity and resource-version semantics. Kind supplies
+// real Cilium validation, generated node configurations and garbage collection.
+func ciliumDefinitions() []*ext.CustomResourceDefinition {
+	var defs []*ext.CustomResourceDefinition
+	for _, kind := range []string{"CiliumNode", "CiliumBGPClusterConfig", "CiliumBGPNodeConfig", "CiliumBGPPeerConfig", "CiliumBGPAdvertisement"} {
+		name := strings.ToLower(kind) + "s"
+		defs = append(defs, &ext.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: name + ".cilium.io"},
+			Spec: ext.CustomResourceDefinitionSpec{Group: "cilium.io", Scope: ext.ClusterScoped,
+				Names: ext.CustomResourceDefinitionNames{Kind: kind, Plural: name},
+				Versions: []ext.CustomResourceDefinitionVersion{{Name: "v2", Storage: true, Served: true,
+					Schema: &ext.CustomResourceValidation{OpenAPIV3Schema: &ext.JSONSchemaProps{Type: "object", XPreserveUnknownFields: new(true)}}}},
+			}})
+	}
+	return defs
+}
+
+type membershipWrite struct {
+	client.Writer
+	before func()
+	after  error
+}
+
+func (w membershipWrite) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if w.before != nil {
+		w.before()
+	}
+	if err := w.Writer.Update(ctx, obj, opts...); err != nil {
+		return err
+	}
+	return w.after
+}
+
+func testMembership(t *testing.T, c client.Client) {
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "edge", Labels: map[string]string{core.LabelHostname: "edge"}}}
+	must(c.Create(ctx, n))
+	resource := func(kind, name string) *unstructured.Unstructured {
+		u := &unstructured.Unstructured{}
+		u.SetAPIVersion("cilium.io/v2")
+		u.SetKind(kind)
+		u.SetName(name)
+		return u
+	}
+	cn := resource("CiliumNode", n.Name)
+	cn.SetLabels(map[string]string{core.LabelHostname: n.Name, "zone": "cilium-only"})
+	must(c.Create(ctx, cn))
+	lease := func(name, inside string) *api.NektarAddressLease {
+		l := &api.NektarAddressLease{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: api.AddressLeaseSpec{
+			GatewayRef: api.GatewayReference{UID: n.UID, Name: name}, NodeRef: api.NodeReference{UID: n.UID, Name: n.Name},
+			Scope: "account/region/" + name, AssignmentGeneration: 1, LocalASN: 65010, ApplianceOuterAddress: "10.0.0.1",
+			InsideCIDR: inside, ConnectAttachmentID: "tgw-attach-00000000000000001",
+		}}
+		must(c.Create(ctx, l))
+		return l
+	}
+	a, b := lease("a", "169.254.100.0/29"), lease("b", "169.254.100.8/29")
+	speaker := cilium.Client{ClusterUID: "cluster", Reader: c, Writer: c}
+	var observed api.BGPStatus
+	add := func(l *api.NektarAddressLease) error {
+		ips := []string{"169.254.100.2", "169.254.100.3"}
+		if l == b {
+			ips = []string{"169.254.100.10", "169.254.100.11"}
+		}
+		tunnel := &api.NektarTunnel{}
+		tunnel.Status.Interface = "nkt" + l.Name
+		tunnel.Spec.GRE.RemoteAddresses = ips
+		tunnel.Spec.BGP = api.TunnelBGP{LocalASN: 65010, RemoteASN: 64512}
+		var err error
+		observed, err = speaker.Configure(ctx, n, l, tunnel, &cilium.Selectors{}, 0)
+		return err
+	}
+	aggregate := func() *unstructured.Unstructured {
+		obj := resource("CiliumBGPClusterConfig", "nektar-node-"+string(n.UID))
+		must(c.Get(ctx, client.ObjectKeyFromObject(obj), obj))
+		return obj
+	}
+	other := resource("CiliumBGPClusterConfig", "other")
+	other.Object["spec"] = map[string]any{"nodeSelector": map[string]any{"matchLabels": map[string]any{"zone": "cilium-only"}}}
+	must(c.Create(ctx, other))
+	if err := add(a); !errors.Is(err, cilium.ErrConflict) {
+		t.Fatalf("missed CiliumNode selector: %v", err)
+	}
+	must(c.Delete(ctx, other))
+	remove := func(l *api.NektarAddressLease) {
+		t.Helper()
+		if err := speaker.Remove(ctx, l, false); !errors.Is(err, cilium.ErrPending) {
+			t.Fatalf("expected peer config deletion: %v", err)
+		}
+		must(speaker.Remove(ctx, l, false))
+	}
+	must(add(a))
+	original := aggregate()
+	speaker.Writer = membershipWrite{Writer: c, before: func() {
+		original.SetAnnotations(map[string]string{"competing": "update"})
+		must(c.Update(ctx, original))
+	}}
+	if err := add(b); !apierrors.IsConflict(err) {
+		t.Fatalf("stale membership write: %v", err)
+	}
+	errLost := errors.New("lost update response")
+	speaker.Writer = membershipWrite{Writer: c, after: errLost}
+	if err := add(b); !errors.Is(err, errLost) {
+		t.Fatalf("lost response: %v", err)
+	}
+	both := aggregate()
+	if len(both.GetOwnerReferences()) != 2 || both.GetAnnotations()["competing"] != "update" {
+		t.Fatal(both)
+	}
+	speaker.Writer = c
+	must(add(b))
+	if both.GetResourceVersion() != aggregate().GetResourceVersion() {
+		t.Error("replayed write on restart")
+	}
+	// The generated spec can update before status catches up. Keep the
+	// departing peer config while either still includes the old member.
+	generated := resource("CiliumBGPNodeConfig", n.Name)
+	generated.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(both, both.GroupVersionKind())})
+	generated.Object["spec"] = original.Object["spec"]
+	status := both.DeepCopy().Object["spec"].(map[string]any)
+	for _, raw := range status["bgpInstances"].([]any) {
+		for _, peer := range raw.(map[string]any)["peers"].([]any) {
+			peer.(map[string]any)["peeringState"] = "established"
+		}
+	}
+	generated.Object["status"] = status
+	must(c.Create(ctx, generated))
+	must(add(b))
+	if len(observed.Established) != 0 {
+		t.Fatal("used stale status before the new member appeared")
+	}
+	must(add(a))
+	if len(observed.Established) != 2 {
+		t.Fatal("lost the incumbent during projection lag")
+	}
+	peer := resource("CiliumBGPPeerConfig", "nektar-"+string(b.UID))
+	generated.SetOwnerReferences(nil)
+	for _, section := range []string{"status", "spec"} {
+		generated.Object["spec"], generated.Object["status"] = original.Object["spec"], original.Object["spec"]
+		generated.Object[section] = both.Object["spec"]
+		must(c.Update(ctx, generated))
+		if err := speaker.Remove(ctx, b, false); !errors.Is(err, cilium.ErrPending) {
+			t.Fatalf("waiting for generated %s: %v", section, err)
+		}
+		must(c.Get(ctx, client.ObjectKeyFromObject(peer), peer))
+	}
+	generated.Object["spec"] = original.Object["spec"]
+	must(c.Update(ctx, generated))
+	remove(b)
+	must(c.Delete(ctx, generated))
+	after := aggregate()
+	if !reflect.DeepEqual(original.Object["spec"], after.Object["spec"]) || !slices.Equal(original.GetOwnerReferences(), after.GetOwnerReferences()) {
+		t.Fatal("sibling changed on removal")
+	}
+	must(add(b))
+	remove(a)
+	must(add(a))
+	if !reflect.DeepEqual(both.Object["spec"], aggregate().Object["spec"]) {
+		t.Error("membership depends on insertion order")
+	}
+	forged := speaker
+	forged.ClusterUID = "other"
+	if err := forged.Remove(ctx, a, false); !errors.Is(err, cilium.ErrConflict) {
+		t.Fatalf("foreign removal: %v", err)
+	}
+	must(c.Delete(ctx, n))
+	replacement := resource("CiliumBGPNodeConfig", n.Name)
+	replacement.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "cilium.io/v2", Kind: "CiliumBGPClusterConfig", Name: "nektar-node-new", UID: "new", Controller: new(true)}})
+	replacement.Object["spec"] = both.Object["spec"]
+	must(c.Create(ctx, replacement))
+	if err := speaker.Remove(ctx, b, true); !errors.Is(err, cilium.ErrPending) {
+		t.Fatalf("abandon old peer configuration: %v", err)
+	}
+	must(speaker.Remove(ctx, b, true))
+	unchanged := replacement.DeepCopy()
+	must(c.Get(ctx, client.ObjectKeyFromObject(replacement), unchanged))
+	if unchanged.GetResourceVersion() != replacement.GetResourceVersion() {
+		t.Fatal("changed the replacement node configuration")
+	}
+	must(c.Delete(ctx, replacement))
+	if err := speaker.Remove(ctx, a, false); !errors.Is(err, cilium.ErrPending) {
+		t.Fatalf("last member deletion: %v", err)
+	}
+	remove(a)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(after), after); !apierrors.IsNotFound(err) {
+		t.Fatalf("empty aggregate: %v", err)
+	}
+}

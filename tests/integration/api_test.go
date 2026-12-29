@@ -3,6 +3,8 @@ package integration_test
 import (
 	"testing"
 
+	core "k8s.io/api/core/v1"
+
 	"github.com/dvzrio/nektar/internal/allocator"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -18,7 +20,12 @@ import (
 
 func apiClient(t *testing.T) client.Client {
 	t.Helper()
-	env := &envtest.Environment{CRDDirectoryPaths: []string{"../../charts/nektar/crds"}, ErrorIfCRDPathMissing: true}
+	env := &envtest.Environment{
+		UseExistingCluster:    new(false),
+		CRDs:                  ciliumDefinitions(),
+		CRDDirectoryPaths:     []string{"../../charts/nektar/crds"},
+		ErrorIfCRDPathMissing: true,
+	}
 	cfg, err := env.Start()
 	if err != nil {
 		t.Fatal(err)
@@ -29,6 +36,9 @@ func apiClient(t *testing.T) client.Client {
 		}
 	})
 	scheme := runtime.NewScheme()
+	if err := core.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	if err := api.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -44,6 +54,7 @@ func TestAPI(t *testing.T) {
 	t.Run("LeaseRace", func(t *testing.T) { testLeaseRace(t, c) })
 	t.Run("Gateway", func(t *testing.T) { testGateway(t, c) })
 	t.Run("AgentSelector", func(t *testing.T) { testAgentSelector(t, c) })
+	t.Run("Membership", func(t *testing.T) { testMembership(t, c) })
 }
 
 func testAgentSelector(t *testing.T, c client.Client) {

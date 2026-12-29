@@ -17,6 +17,8 @@ for kind in ciliumbgpadvertisements ciliumbgppeerconfigs ciliumbgpclusterconfigs
     allowed "$controller" delete "$kind"
 done
 allowed "$controller" get ciliumbgpnodeconfigs
+allowed "$controller" list ciliumnodes
+[ "$(allowed "$controller" update ciliumnodes)" = no ]
 kubectl auth can-i -n kube-system --as "$controller" get configmap/cilium-config
 [ "$(kubectl auth can-i -n kube-system --as "$controller" get configmap/other)" = no ]
 [ "$(kubectl auth can-i -n kube-system --as "$controller" update configmap/cilium-config)" = no ]
@@ -360,7 +362,9 @@ kubectl delete nektargateway lab --wait=false
 kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=WaitingForRoutes nektargateway/lab --timeout=60s
 kubectl wait --for=delete "ciliumbgpadvertisement/$instance" --timeout=30s
 router birdc show route all | grep -q "bgp_next_hop: $inside"
-kubectl get ciliumbgpclusterconfig "$instance" >/dev/null
+aggregate=nektar-node-$(echo "$tunnel" | jq -r .spec.nodeRef.uid)
+kubectl get ciliumbgpclusterconfig "$aggregate" -o json | jq -e --arg instance "$instance" '
+    any(.spec.bgpInstances[]; .name==$instance)' >/dev/null
 [ "$(kubectl get nektartunnel "$name" -o jsonpath='{.spec.desiredState}')" = Present ]
 kubectl delete ciliumbgpadvertisement hold-route
 # Observe withdrawal of the blocked path before allowing GRE cleanup.

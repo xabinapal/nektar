@@ -20,7 +20,7 @@ rules:
     resources: [ciliumbgpclusterconfigs, ciliumbgppeerconfigs, ciliumbgpadvertisements]
     verbs: [get, create, update, delete]
   - apiGroups: [cilium.io]
-    resources: [ciliumbgpclusterconfigs, ciliumbgpadvertisements]
+    resources: [ciliumbgpclusterconfigs, ciliumbgpadvertisements, ciliumnodes]
     verbs: [list]
   - apiGroups: [cilium.io]
     resources: [ciliumbgpnodeconfigs]
