@@ -197,9 +197,6 @@ func TestAgentAvailability(t *testing.T) {
 	l := &api.NektarAddressLease{}
 	tu := &api.NektarTunnel{}
 	tu.Spec.DesiredState = "Present"
-	if failedPath(l, tu) {
-		t.Fatal("penalized initial or legacy observation")
-	}
 	tu.CreationTimestamp = metav1.Now()
 	if failedPath(l, tu) {
 		t.Fatal("no startup grace")
@@ -210,9 +207,11 @@ func TestAgentAvailability(t *testing.T) {
 		t.Fatal("indefinite startup grace")
 	}
 	tu.Status.Conditions = []metav1.Condition{{Type: "HostObserved", Status: metav1.ConditionTrue}, {Type: "CiliumAttached", Status: metav1.ConditionTrue}}
-	if failedPath(l, tu) {
-		t.Fatal("rejected healthy legacy agent")
+	l.Status.Published = true
+	if !failedPath(l, tu) {
+		t.Fatal("kept a published path without an Agent heartbeat")
 	}
+	l.Status.Published = false
 	now := metav1.Now()
 	tu.Status.LastChecked = &now
 	tu.Status.Conditions[0].Status = metav1.ConditionFalse

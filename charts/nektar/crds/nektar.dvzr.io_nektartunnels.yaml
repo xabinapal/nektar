@@ -250,7 +250,8 @@ spec:
               interface:
                 type: string
               lastChecked:
-                description: LastChecked is absent on agents predating periodic observations.
+                description: LastChecked records the latest Agent check of a present
+                  assignment.
                 format: date-time
                 type: string
               mtu:

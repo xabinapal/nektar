@@ -38,23 +38,17 @@ func matchesHost(n *corev1.Node, l *api.NektarAddressLease) bool {
 }
 
 // A Ready kubelet is not proof that its Agent can maintain a tunnel.
-// An initial observation or a legacy Agent need not have a heartbeat.
 func failedPath(l *api.NektarAddressLease, t *api.NektarTunnel) bool {
 	if t.Spec.GatewayRef != l.Spec.GatewayRef || t.Spec.NodeRef != l.Spec.NodeRef ||
 		t.Spec.AssignmentGeneration != l.Spec.AssignmentGeneration || t.Spec.AWS.ConnectPeerID != l.Status.ConnectPeerID ||
 		t.DeletionTimestamp != nil || t.Spec.DesiredState != "Present" {
 		return false
 	}
-	if stale(t) {
-		return true
+	// Allow a new assignment to converge before looking for a replacement.
+	if !l.Status.Published && (t.CreationTimestamp.IsZero() || time.Since(t.CreationTimestamp.Time) < replacementGrace) {
+		return false
 	}
-	if l.Status.Published {
-		return observedStatus(t, "HostObserved", metav1.ConditionFalse) || observedStatus(t, "CiliumAttached", metav1.ConditionFalse)
-	}
-	// Startup may take several Agent passes. A working legacy Agent has
-	// current conditions even when it does not report a heartbeat.
-	return !t.CreationTimestamp.IsZero() && time.Since(t.CreationTimestamp.Time) >= replacementGrace &&
-		(!current(t, "HostObserved") || !current(t, "CiliumAttached"))
+	return !current(t, "HostObserved") || !current(t, "CiliumAttached")
 }
 
 func (r *reconciler) observeHosts(ctx context.Context, g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]*api.NektarAddressLease) error {

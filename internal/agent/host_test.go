@@ -4,9 +4,29 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 )
+
+func TestObservationRefresh(t *testing.T) {
+	var tunnel api.NektarTunnel
+	tunnel.Spec.DesiredState = "Present"
+	if !updateObservation(&tunnel, api.TunnelStatus{}) || updateObservation(&tunnel, api.TunnelStatus{}) {
+		t.Fatal("expected a single initial heartbeat")
+	}
+	for _, shift := range []time.Duration{-time.Minute, time.Hour} {
+		tunnel.Status.LastChecked.Time = time.Now().Add(shift)
+		if !updateObservation(&tunnel, api.TunnelStatus{}) || tunnel.Status.LastChecked.After(time.Now()) {
+			t.Fatalf("heartbeat was not corrected after %v", shift)
+		}
+	}
+	tunnel.Spec.DesiredState = "Absent"
+	tunnel.Status.LastChecked = nil
+	if updateObservation(&tunnel, api.TunnelStatus{}) || tunnel.Status.LastChecked != nil {
+		t.Fatal("removal needs no heartbeat")
+	}
+}
 
 func TestNetworkScope(t *testing.T) {
 	spec := api.TunnelSpec{AWS: api.TunnelAWS{ApplianceOuterAddress: "10.0.0.1", TransitGatewayOuterAddress: "10.0.1.1"},

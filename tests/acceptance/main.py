@@ -39,8 +39,7 @@ def create(aws, platform, keep):
     for name in tools:
         if not shutil.which(name):
             raise ValueError(f"Missing {name}")
-    previous = os.getenv("PREVIOUS_TAG") if not keep else None
-    bundle = deploy.build(lab, previous=previous)
+    bundle = deploy.build(lab)
     ready = False
     try:
         net = network.create(lab)
@@ -52,7 +51,7 @@ def create(aws, platform, keep):
             raise
         state["network"] = net
         deploy.prepare(lab, net)
-        deploy.install(lab, state, bundle, previous)
+        deploy.install(lab, state, bundle)
         if keep:
             lab.record("ready")
             ready = True
@@ -102,8 +101,7 @@ def main(action):
             scenarios.run(lab, state)
             lab.record("scenarios passed")
         elif action == "renew":
-            deploy.controller_session(lab)
-            deploy.rollout(lab, "deployment/nektar-controller", restart=True)
+            deploy.renew(lab)
         elif action == "deploy":
             bundle = deploy.build(lab)
             running = compute.kubectl(

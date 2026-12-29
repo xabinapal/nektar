@@ -312,16 +312,6 @@ fi""",
         traffic(lab, state)
 
 
-def upgrade(lab, state, bundle):
-    version, chart, _, _ = bundle
-    with continuous(lab, state):
-        deploy.release(lab, state, chart, version)
-        for obj in ("deployment/nektar-controller", "daemonset/nektar-agent"):
-            deploy.rollout(lab, obj, restart=False)
-        convergence(lab, state)
-        traffic(lab, state)
-
-
 def replace(lab, state, bundle):
     endpoint = get(lab, "pod/echo")["spec"]["nodeName"]
     (victim,) = set(state["workers"]) - {endpoint}
@@ -339,8 +329,6 @@ def run(lab, state, bundle=None):
     # Initial provisioning waits for both Connect peers in sequence.
     convergence(lab, state, timeout=30 * 60)
     traffic(lab, state)
-    if bundle and state["version"] != bundle[0]:
-        upgrade(lab, state, bundle)
     lab.record("testing", version=state["version"])
     failures(lab, state)
     if bundle:

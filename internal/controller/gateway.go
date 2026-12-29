@@ -72,7 +72,8 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 	}
 	// Status checkpoints must not turn a rejected request into a hot loop.
 	changes := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-		return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() || e.ObjectNew.GetDeletionTimestamp() != nil && e.ObjectOld.GetDeletionTimestamp() == nil
+		return e.ObjectOld.GetUID() != e.ObjectNew.GetUID() || e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+			e.ObjectNew.GetDeletionTimestamp() != nil && e.ObjectOld.GetDeletionTimestamp() == nil
 	}}
 	// Enqueue only from the local cache. A resync still covers missed events.
 	affected := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -110,7 +111,8 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 	})
 	nodeChanges := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 		a, b := e.ObjectOld.(*corev1.Node), e.ObjectNew.(*corev1.Node)
-		return readyNode(a) != readyNode(b) || internalIP(a) != internalIP(b) || a.Spec.Unschedulable != b.Spec.Unschedulable || !reflect.DeepEqual(a.Labels, b.Labels)
+		return a.UID != b.UID || readyNode(a) != readyNode(b) || internalIP(a) != internalIP(b) ||
+			a.Spec.Unschedulable != b.Spec.Unschedulable || !reflect.DeepEqual(a.Labels, b.Labels)
 	}}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&api.NektarGateway{}, builder.WithPredicates(changes)).
@@ -249,11 +251,10 @@ func tunnelName(l *api.NektarAddressLease) string {
 	return fmt.Sprintf("tunnel-%s-%s-%d", l.Spec.GatewayRef.UID, l.Spec.NodeRef.UID, l.Spec.AssignmentGeneration)
 }
 
-// Older Agents only write on a status change. Once heartbeats are present,
-// require a recent observation before admitting or retaining a path.
+// A present assignment needs a recent observation, even if its conditions have not changed.
 func stale(t *api.NektarTunnel) bool {
 	if t.Status.LastChecked == nil {
-		return false
+		return true
 	}
 	age := time.Since(t.Status.LastChecked.Time)
 	return age > 90*time.Second || age < -30*time.Second
@@ -263,14 +264,10 @@ func current(t *api.NektarTunnel, kind string) bool {
 	if kind != "HostStateRemoved" && stale(t) {
 		return false
 	}
-	return observedStatus(t, kind, metav1.ConditionTrue)
-}
-
-func observedStatus(t *api.NektarTunnel, kind string, status metav1.ConditionStatus) bool {
 	s := t.Status
 	observed := meta.FindStatusCondition(s.Conditions, kind)
 	return s.NodeUID == t.Spec.NodeRef.UID && s.AssignmentGeneration == t.Spec.AssignmentGeneration &&
-		s.ObservedGeneration == t.Generation && observed != nil && observed.ObservedGeneration == t.Generation && observed.Status == status
+		s.ObservedGeneration == t.Generation && observed != nil && observed.ObservedGeneration == t.Generation && observed.Status == metav1.ConditionTrue
 }
 
 func updatePublication(g *api.NektarGateway, err error) {

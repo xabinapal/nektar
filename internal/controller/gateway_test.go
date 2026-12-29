@@ -41,14 +41,21 @@ func TestCurrentObservation(t *testing.T) {
 	tunnel.Generation = 3
 	tunnel.Spec.NodeRef.UID = "current"
 	tunnel.Spec.AssignmentGeneration = 4
+	now := metav1.Now()
 	tunnel.Status = api.TunnelStatus{
-		NodeUID: "current", ObservedGeneration: 3, AssignmentGeneration: 4,
+		LastChecked: &now,
+		NodeUID:     "current", ObservedGeneration: 3, AssignmentGeneration: 4,
 		Conditions: []metav1.Condition{{Type: "HostObserved", Status: metav1.ConditionTrue, ObservedGeneration: 3}},
 	}
 	if !current(&tunnel, "HostObserved") {
 		t.Fatal("missing current observation")
 	}
 	for _, change := range []func(*api.TunnelStatus){
+		func(s *api.TunnelStatus) { s.LastChecked = nil },
+		func(s *api.TunnelStatus) {
+			future := metav1.NewTime(time.Now().Add(time.Minute))
+			s.LastChecked = &future
+		},
 		func(s *api.TunnelStatus) {
 			old := metav1.NewTime(time.Now().Add(-2 * time.Minute))
 			s.LastChecked = &old
@@ -68,6 +75,7 @@ func TestCurrentObservation(t *testing.T) {
 	if current(&tunnel, "HostStateRemoved") {
 		t.Fatal("observation is not a removal acknowledgement")
 	}
+	tunnel.Status.LastChecked = nil
 	tunnel.Status.Conditions[0].Type = "HostStateRemoved"
 	if !current(&tunnel, "HostStateRemoved") {
 		t.Fatal("missing removal acknowledgement")

@@ -23,11 +23,11 @@ CREDENTIALS = {
 }
 
 
-def build(lab, platform="linux/amd64", previous=None):
+def build(lab, platform="linux/amd64"):
     revision = local("git", "rev-parse", "HEAD").strip()
     version = f"dev-{revision[:10]}-{uuid4().hex[:8]}"
     date = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    created = [f"nektar-{component}:{version}" for component in COMPONENTS]
+    images = [f"nektar-{component}:{version}" for component in COMPONENTS]
     exported = False
     try:
         local(
@@ -41,9 +41,6 @@ def build(lab, platform="linux/amd64", previous=None):
             timeout=1200,
             capture=False,
         )
-        images = created.copy()
-        if previous:
-            images.extend(f"nektar-{component}:{previous}" for component in COMPONENTS)
         ids = local("docker", "image", "inspect", "--format", "{{.Id}}", *images).splitlines()
         lab.path.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = lab.path / "images.tar.gz"
@@ -58,8 +55,8 @@ def build(lab, platform="linux/amd64", previous=None):
                 raise RuntimeError("Docker image export failed")
         exported = True
     finally:
-        # A failed build may have loaded only one tag. Never remove PREVIOUS_TAG.
-        subprocess.run(["docker", "image", "rm", *created], check=exported)
+        # A failed build may have loaded only one tag.
+        subprocess.run(["docker", "image", "rm", *images], check=exported)
     manifest = json.loads((ROOT / "charts/release-please-manifest.json").read_text())
     chart = ROOT / f"dist/charts/nektar-{manifest['charts/nektar']}.tgz"
     with path.open("rb") as src:
@@ -194,19 +191,16 @@ def controller_session(lab):
     lab.record("controller session", expires=credentials["Expiration"].isoformat())
 
 
-def rollout(lab, workload, *, restart):
-    if restart:
-        kubectl(lab, "-n", NAMESPACE, "rollout", "restart", workload)
+def renew(lab):
+    controller_session(lab)
+    workload = "deployment/nektar-controller"
+    kubectl(lab, "-n", NAMESPACE, "rollout", "restart", workload)
     kubectl(lab, "-n", NAMESPACE, "rollout", "status", workload, "--timeout=3m")
 
 
-def install(lab, state, bundle, previous=None):
+def install(lab, state, bundle):
     version, chart, _, _ = bundle
     load(lab, state["workers"], bundle)
-    release(lab, state, chart, previous or version)
-
-
-def release(lab, state, chart, version):
     local(
         "helm",
         "upgrade",

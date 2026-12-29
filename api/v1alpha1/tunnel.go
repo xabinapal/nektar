@@ -90,7 +90,7 @@ type TunnelBGP struct {
 }
 
 type TunnelStatus struct {
-	// LastChecked is absent on agents predating periodic observations.
+	// LastChecked records the latest Agent check of a present assignment.
 	LastChecked          *metav1.Time `json:"lastChecked,omitempty"`
 	ObservedGeneration   int64        `json:"observedGeneration,omitempty"`
 	AssignmentGeneration int64        `json:"assignmentGeneration,omitempty"`

@@ -31,17 +31,16 @@ class DeploymentTest(unittest.TestCase):
                 patch.object(Path, "read_bytes", return_value=b"chart"),
             ):
                 self.run.path = Path(tmp)
-                local.side_effect = ["revision", TimeoutError if failed else None, "a\nb\nc\nd"]
+                local.side_effect = ["revision", TimeoutError if failed else None, "a\nb"]
                 proc = save.return_value.__enter__.return_value
                 proc.stdout = io.BytesIO(b"archive")
                 proc.wait.return_value = 0
                 if failed:
                     with self.assertRaises(TimeoutError):
-                        deploy.build(self.run, previous="stable")
+                        deploy.build(self.run)
                 else:
-                    deploy.build(self.run, previous="stable")
+                    deploy.build(self.run)
                     self.assertEqual(save.call_args.args[0][3:5], ["--platform", "linux/amd64"])
-                    self.assertIn("nektar-agent:stable", save.call_args.args[0])
                 remove.assert_called_once_with(
                     [
                         "docker",

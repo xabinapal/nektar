@@ -305,34 +305,6 @@ IP 169.254.1.1.1234 > 169.254.1.2.179: Flags [S], seq 3"""
         )
         self.assertNotIn("test-token", str(self.run.record.mock_calls))
 
-    def test_upgrade_before_failover(self):
-        state = {
-            "version": "previous",
-            "network": {"client": {"attachment": "client"}, "allowed": "a", "excluded": "b"},
-        }
-        bundle = ("current", "chart", "archive", "sha")
-        versions = []
-        with (
-            tempfile.TemporaryDirectory(dir=ROOT / ".local") as tmp,
-            patch("scenarios.setup"),
-            patch("scenarios.continuous"),
-            patch("scenarios.traffic", side_effect=lambda _, run: versions.append(run["version"])),
-            patch("scenarios.convergence"),
-            patch("deploy.kubectl") as kube,
-            patch("deploy.local") as helm,
-            patch("scenarios.failures", side_effect=RuntimeError("failover")),
-            self.assertRaisesRegex(RuntimeError, "failover"),
-        ):
-            self.run.path = Path(tmp)
-            scenarios.run(self.run, state, bundle)
-        self.assertEqual(versions, ["previous", "current"])
-        helm.assert_called_once()
-        self.assertEqual(
-            json.loads(helm.call_args.kwargs["stdin"])["agent"]["image"]["tag"], "current"
-        )
-        self.assertEqual(state["version"], "current")
-        self.assertFalse(any("restart" in c.args for c in kube.call_args_list))
-
     def test_failed_monitor_stop_cancels_the_ssm_command(self):
         ssm = self.aws.client("ssm")
         cmd = "0" * 36

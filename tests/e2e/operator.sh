@@ -41,7 +41,9 @@ leader() {
 leader_pod() {
     # Host-networked controllers use the node hostname in their Lease identity.
     system get pods -l app.kubernetes.io/name=nektar-controller \
-        --field-selector "spec.nodeName=${1%%_*}" -o jsonpath='{.items[0].metadata.name}'
+        --field-selector "spec.nodeName=${1%%_*}" -o json |
+        jq -er '.items[] | select(.metadata.deletionTimestamp==null and
+            any(.status.conditions[]; .type=="Ready" and .status=="True")) | .metadata.name'
 }
 changed_leader() {
     current=$(leader)

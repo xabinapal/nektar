@@ -3,11 +3,6 @@
 [ "$(kubectl config current-context)" = kind-nektar ]
 attempt_limit=150
 
-roll() {
-    system set image "$1/nektar-$2" "$2=nektar-$2:$3"
-    system rollout status "$1/nektar-$2" --timeout=3m
-}
-
 fault() {
     docker exec nektar-control-plane curl -fsS "http://$endpoint:8080/fault" -d "Action=${1:-}&Code=${2:-}"
     kubectl label service echo "retry=${2:-clear}" --overwrite
@@ -51,46 +46,30 @@ end_traffic() {
 
 leader_ready() {
     current=$(leader)
-    [ -n "$current" ] && system get pod "$(leader_pod "$current")" --ignore-not-found -o json | jq -se '
-        length==1 and (.[0]|.metadata.deletionTimestamp==null and any(.status.conditions[]; .type=="Ready" and .status=="True"))' >/dev/null
+    [ -n "$current" ] && leader_pod "$current" >/dev/null
 }
 
 read_again() {
     inventory | jq -e --argjson before "$1" '.Requests.DescribeTransitGateways > $before' >/dev/null
 }
 
-switch_controller() {
-    roll deployment controller "$1"
-    wait_for leader_ready
-    wait_for read_again "$(inventory | jq .Requests.DescribeTransitGateways)"
-    wait_for healthy 4
-    echo "Verified active controller $1 with four live paths"
-}
-
 fresh_agents() {
-    kubectl get nektartunnels -o json | jq -e '
-        (.items|length)==4 and all(.items[]; (.status.lastChecked|fromdateiso8601) > now-60)' >/dev/null
+    kubectl get nektartunnels -o json | jq -e --argjson since "$1" '
+        (.items|length)==4 and all(.items[]; (.status.lastChecked|fromdateiso8601) > $since)' >/dev/null
 }
 
 rollouts() {
     before=$(assignments)
-    if [ -n "${PREVIOUS_TAG:-}" ]; then
-        switch_controller dev
-        roll daemonset agent dev
-        wait_for fresh_agents
-        wait_for healthy 4
-        # The older Agent cannot refresh an existing heartbeat. Roll the
-        # Controller back first and keep it there through heartbeat expiry.
-        switch_controller "$PREVIOUS_TAG"
-        roll daemonset agent "$PREVIOUS_TAG"
-        sleep 95
-        wait_for healthy 4
-        check_traffic
-        roll daemonset agent dev
-        wait_for fresh_agents
-        switch_controller dev
-        check_traffic
-    fi
+    system rollout restart deployment/nektar-controller
+    system rollout status deployment/nektar-controller --timeout=3m
+    wait_for leader_ready
+    wait_for read_again "$(inventory | jq .Requests.DescribeTransitGateways)"
+    wait_for healthy 4
+    system rollout restart daemonset/nektar-agent
+    system rollout status daemonset/nektar-agent --timeout=3m
+    wait_for fresh_agents "$(date +%s)"
+    wait_for healthy 4
+    check_traffic
     # Hold the API server briefly, with automatic resumption inside the node.
     docker exec nektar-control-plane sh -ec '
         pid=$(pidof kube-apiserver)
@@ -364,10 +343,6 @@ exercise() {
     end_traffic
 }
 
-if [ -n "${PREVIOUS_TAG:-}" ]; then
-    roll deployment controller "$PREVIOUS_TAG"
-    roll daemonset agent "$PREVIOUS_TAG"
-fi
 start_simulator "$(echo "$fixture" | jq -c '.LoseResponses=false')"
 endpoint=$(system get pod connect -o jsonpath='{.status.podIP}')
 # Keep the client backend, fixture, API and a resolver outside the failed set.
