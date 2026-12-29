@@ -6,19 +6,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/smithy-go"
-	"k8s.io/apimachinery/pkg/types"
-
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-
-	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
-	"github.com/dvzrio/nektar/internal/awsclient"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
 )
 
 func TestTunnelHeartbeat(t *testing.T) {
@@ -98,11 +94,11 @@ func TestAttachmentCheckpoints(t *testing.T) {
 		t.Fatalf("failed checkpoint leaked an unsent create: %+v, %v", g.Status, err)
 	}
 	g.Status.Attachments = []api.AttachmentStatus{{Token: "token", ID: "created"}}
-	inv := &awsclient.Inventory{}
+	inv := &tgwconnect.Inventory{}
 	if err := r.removeAttachment(ctx, g, inv, nil, 0); !errors.Is(err, errUncertain) || len(g.Status.Attachments) != 1 {
 		t.Fatal("forgot an initially invisible create")
 	}
-	found := map[string]*ec2types.TransitGatewayConnect{"token": {State: "available"}}
+	found := map[string]*tgwconnect.Attachment{"token": {State: "available"}}
 	if err := r.removeAttachment(ctx, g, inv, found, 0); !errors.Is(err, errPending) || !g.Status.Attachments[0].Retiring {
 		t.Fatal("did not checkpoint retirement before deletion")
 	}
@@ -144,19 +140,7 @@ func TestAbandonmentRequiresIndependentNodeIdentity(t *testing.T) {
 	}
 }
 
-func TestRejectionAndDisruption(t *testing.T) {
-	for code, reason := range map[string]string{
-		"UnauthorizedOperation":                  "AWSAccessDenied",
-		"RequestLimitExceeded":                   "AWSRateLimited",
-		"TransitGatewayConnectPeerLimitExceeded": "CapacityBlocked",
-		"TransitGatewayAttachmentLimitExceeded":  "CapacityBlocked",
-		"InternalError":                          "",
-	} {
-		err := &smithy.GenericAPIError{Code: code}
-		if awsclient.Rejection(err) != reason || awsclient.Rejected(err) != (reason != "") {
-			t.Fatal(code)
-		}
-	}
+func TestDisruption(t *testing.T) {
 	_, nodes := cluster()
 	chosen := []*corev1.Node{&nodes[0], &nodes[2]}
 	owned := map[types.UID]*api.NektarAddressLease{}

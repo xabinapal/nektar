@@ -6,11 +6,10 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
-	ktypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
-	"github.com/dvzrio/nektar/internal/awsclient"
+	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
 )
 
 func tablesMatch(ref api.AttachmentStatus, want *api.RouteTables) bool {
@@ -22,10 +21,10 @@ func tablesMatch(ref api.AttachmentStatus, want *api.RouteTables) bool {
 
 // Only examine relationships on attachments whose tokens and identities
 // matched this Gateway. Never change the underlying VPC attachment.
-func (r *reconciler) routing(ctx context.Context, g *api.NektarGateway, found map[string]*types.TransitGatewayConnect, owned map[ktypes.UID]*api.NektarAddressLease) error {
+func (r *reconciler) routing(ctx context.Context, g *api.NektarGateway, found map[string]*tgwconnect.Attachment, owned map[types.UID]*api.NektarAddressLease) error {
 	want := g.Spec.AWS.RouteTables
 	validation := r.cloud.ValidateTables(ctx, g.Spec.AWS)
-	if validation != nil && !errors.Is(validation, awsclient.ErrRouteTables) {
+	if validation != nil && !errors.Is(validation, tgwconnect.ErrRouteTables) {
 		return validation
 	}
 	var change *api.AttachmentStatus
@@ -62,7 +61,7 @@ func (r *reconciler) routing(ctx context.Context, g *api.NektarGateway, found ma
 	}
 	if change != nil {
 		if want == nil {
-			return fmt.Errorf("%w: %s needs an association and propagation", awsclient.ErrRouteTables, change.ID)
+			return fmt.Errorf("%w: %s needs an association and propagation", tgwconnect.ErrRouteTables, change.ID)
 		}
 		if err := r.cloud.ApplyTables(ctx, *change, want); err != nil {
 			return err

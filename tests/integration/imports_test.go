@@ -12,15 +12,15 @@ const module = "github.com/dvzrio/nektar/"
 
 func TestImportBoundaries(t *testing.T) {
 	production := []string{"simulator", "github.com/osrg/gobgp"}
-	aws := []string{"github.com/aws/aws-sdk-go", "github.com/aws/aws-sdk-go-v2"}
-	controller := []string{"internal/controller", "internal/allocator", "internal/awsclient"}
+	aws := []string{"github.com/aws/aws-sdk-go", "github.com/aws/aws-sdk-go-v2", "github.com/aws/smithy-go"}
+	controller := []string{"internal/controller", "internal/allocator", "internal/aws/tgwconnect"}
 	host := []string{"internal/agent", "github.com/vishvananda/netlink"}
 	for _, arch := range []string{"amd64", "arm64"} {
 		t.Run(arch, func(t *testing.T) {
-			deps := linuxDependencies(t, arch)
-			check := func(pkg string, forbidden []string) {
+			direct, deps := linuxDependencies(t, arch)
+			check := func(tree map[string][]string, pkg string, forbidden []string) {
 				t.Helper()
-				imports, ok := deps[pkg]
+				imports, ok := tree[pkg]
 				if !ok {
 					t.Errorf("missing package %s", pkg)
 				}
@@ -33,8 +33,13 @@ func TestImportBoundaries(t *testing.T) {
 				}
 			}
 
-			check("cmd/controller", slices.Concat(production, host))
-			check("cmd/agent", slices.Concat(production, aws, controller))
+			for pkg := range direct {
+				if pkg != "internal/aws/tgwconnect" {
+					check(direct, pkg, aws)
+				}
+			}
+			check(deps, "cmd/controller", slices.Concat(production, host))
+			check(deps, "cmd/agent", slices.Concat(production, aws, controller))
 		})
 	}
 }
@@ -45,10 +50,10 @@ func within(path, root string) bool {
 
 // Use the same build constraints as the images. Go's Deps includes indirect
 // imports, so sharing a package cannot hide a forbidden dependency.
-func linuxDependencies(t *testing.T, arch string) map[string][]string {
+func linuxDependencies(t *testing.T, arch string) (map[string][]string, map[string][]string) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-f",
-		`{{if not .DepOnly}}{{.ImportPath}} {{join .Deps " "}}{{end}}`, "./...")
+		`{{if not .DepOnly}}{{.ImportPath}} {{join .Imports " "}} | {{join .Deps " "}}{{end}}`, "./...")
 	cmd.Dir = "../.."
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
 	cmd.Stderr = os.Stderr
@@ -56,13 +61,15 @@ func linuxDependencies(t *testing.T, arch string) map[string][]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deps := make(map[string][]string)
+	direct, deps := make(map[string][]string), make(map[string][]string)
 	for line := range strings.Lines(string(output)) {
 		fields := strings.Fields(line)
 		for i, path := range fields {
 			fields[i] = strings.TrimPrefix(path, module)
 		}
-		deps[fields[0]] = fields[1:]
+		sep := slices.Index(fields, "|")
+		direct[fields[0]] = fields[1:sep]
+		deps[fields[0]] = fields[sep+1:]
 	}
-	return deps
+	return direct, deps
 }

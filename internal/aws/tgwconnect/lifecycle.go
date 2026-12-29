@@ -1,4 +1,4 @@
-package awsclient
+package tgwconnect
 
 import (
 	"context"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
@@ -23,8 +24,18 @@ type Client struct {
 	region, cluster string
 }
 
-func New(cfg aws.Config, cluster string) *Client {
-	return newClient(cfg, cluster, 15*time.Second)
+func New(ctx context.Context, cluster string, record func(string)) (*Client, error) {
+	cfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
+		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("NektarRequests", func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
+			record(stack.ID())
+			return next.HandleInitialize(ctx, in)
+		}), middleware.Before)
+	})
+	return newClient(cfg, cluster, 15*time.Second), nil
 }
 
 // Bound the entire call, including retries, without canceling the parent
@@ -74,9 +85,18 @@ func matches(actual, expected []types.Tag) bool {
 	return true
 }
 
+type Attachment struct {
+	ID, State string
+}
+
+type Peer struct {
+	ID, State, OuterAddress string
+	raw                     *types.TransitGatewayConnectPeer
+}
+
 // Attachments verifies the whole set before any mutation. A response lost
 // during creation can only be recovered under its own checkpointed token.
-func (c *Client) Attachments(i *Inventory, g *api.NektarGateway) (map[string]*types.TransitGatewayConnect, error) {
+func (c *Client) Attachments(i *Inventory, g *api.NektarGateway) (map[string]*Attachment, error) {
 	want := make(map[string]string)
 	ids := make(map[string]bool)
 	for _, ref := range g.Status.Attachments {
@@ -88,7 +108,7 @@ func (c *Client) Attachments(i *Inventory, g *api.NektarGateway) (map[string]*ty
 			ids[ref.ID] = true
 		}
 	}
-	found := make(map[string]*types.TransitGatewayConnect)
+	found := make(map[string]*Attachment)
 	for n := range i.attachments {
 		a := &i.attachments[n]
 		id := aws.ToString(a.TransitGatewayAttachmentId)
@@ -103,13 +123,13 @@ func (c *Client) Attachments(i *Inventory, g *api.NektarGateway) (map[string]*ty
 			aws.ToString(a.TransportTransitGatewayAttachmentId) != g.Spec.AWS.TransportAttachmentID {
 			return nil, ErrConflict
 		}
-		found[token] = a
+		found[token] = &Attachment{ID: id, State: string(a.State)}
 	}
 	return found, nil
 }
 
-func (c *Client) Peer(i *Inventory, g *api.NektarGateway, l *api.NektarAddressLease) (*types.TransitGatewayConnectPeer, error) {
-	var found *types.TransitGatewayConnectPeer
+func (c *Client) Peer(i *Inventory, g *api.NektarGateway, l *api.NektarAddressLease) (*Peer, error) {
+	var found *Peer
 	want := c.tags(g, l, "")
 	recorded := l.Status.ConnectPeerID
 	for n := range i.peers {
@@ -134,7 +154,7 @@ func (c *Client) Peer(i *Inventory, g *api.NektarGateway, l *api.NektarAddressLe
 				return nil, ErrConflict
 			}
 		}
-		found = p
+		found = &Peer{ID: id, State: string(p.State), OuterAddress: aws.ToString(cfg.TransitGatewayAddress), raw: p}
 	}
 	return found, nil
 }

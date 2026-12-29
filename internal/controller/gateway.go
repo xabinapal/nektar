@@ -10,8 +10,6 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/smithy-go/middleware"
 	corev1 "k8s.io/api/core/v1"
 	discovery "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -29,7 +27,7 @@ import (
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 	"github.com/dvzrio/nektar/internal/allocator"
-	"github.com/dvzrio/nektar/internal/awsclient"
+	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
 )
 
 const finalizer = "nektar.dvzr.io/assignments"
@@ -48,7 +46,7 @@ var (
 type reconciler struct {
 	client.Client
 	reader     client.Reader
-	cloud      *awsclient.Client
+	cloud      *tgwconnect.Client
 	agentNodes client.MatchingLabels
 	backoff    *flowcontrol.Backoff
 }
@@ -58,19 +56,15 @@ func Setup(ctx context.Context, mgr ctrl.Manager) error {
 	if err := mgr.GetAPIReader().Get(ctx, client.ObjectKey{Name: "kube-system"}, &system); err != nil {
 		return err
 	}
-	cfg, err := config.LoadDefaultConfig(ctx)
+	cloud, err := tgwconnect.New(ctx, string(system.UID), func(operation string) {
+		requests.WithLabelValues(operation).Inc()
+	})
 	if err != nil {
 		return err
 	}
-	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
-		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("NektarRequests", func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (middleware.InitializeOutput, middleware.Metadata, error) {
-			requests.WithLabelValues(stack.ID()).Inc()
-			return next.HandleInitialize(ctx, in)
-		}), middleware.Before)
-	})
 	r := &reconciler{
 		Client: mgr.GetClient(), reader: mgr.GetAPIReader(),
-		cloud:   awsclient.New(cfg, string(system.UID)),
+		cloud:   cloud,
 		backoff: flowcontrol.NewBackOffWithJitter(2*time.Second, 45*time.Second, 0.25),
 	}
 	if err := json.Unmarshal([]byte(os.Getenv("AGENT_NODE_SELECTOR")), &r.agentNodes); err != nil || len(r.agentNodes) == 0 {
@@ -163,7 +157,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	g.Status.UnavailableNodes = nil
 	err := r.sync(ctx, &g)
 	key := string(g.UID)
-	if awsclient.Rejection(err) == "AWSRateLimited" {
+	if tgwconnect.Rejection(err) == "AWSRateLimited" {
 		r.backoff.GC()
 		r.backoff.Next(key, time.Now())
 		err = errThrottled
@@ -189,13 +183,13 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "CreateUnconfirmed", errUncertain.Error()
 	case errors.Is(err, errBGPConflict):
 		condition.Reason, condition.Message = "BGPConflict", errBGPConflict.Error()
-	case errors.Is(err, awsclient.ErrConflict):
-		condition.Reason, condition.Message = "OwnershipConflict", awsclient.ErrConflict.Error()
+	case errors.Is(err, tgwconnect.ErrConflict):
+		condition.Reason, condition.Message = "OwnershipConflict", tgwconnect.ErrConflict.Error()
 	case errors.Is(err, errDisruption):
 		condition.Reason, condition.Message = "DisruptionRequired", err.Error()
 	case errors.Is(err, allocator.ErrExhausted):
 		condition.Reason, condition.Message = "CapacityBlocked", err.Error()
-	case errors.Is(err, awsclient.ErrRouteTables):
+	case errors.Is(err, tgwconnect.ErrRouteTables):
 		condition.Reason, condition.Message = "InvalidRouteTables", err.Error()
 	case errors.Is(err, errRoutes):
 		condition.Reason, condition.Message = "InvalidReturnNetworks", err.Error()
@@ -208,8 +202,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	case errors.Is(err, errThrottled):
 		condition.Reason, condition.Message = "AWSRateLimited", errThrottled.Error()
 		delay = r.backoff.Get(key)
-	case awsclient.Rejection(err) != "":
-		condition.Reason = awsclient.Rejection(err)
+	case tgwconnect.Rejection(err) != "":
+		condition.Reason = tgwconnect.Rejection(err)
 		switch condition.Reason {
 		case "AWSAccessDenied":
 			condition.Message = "EC2 denied the request. Check Controller permissions"

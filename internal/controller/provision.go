@@ -8,7 +8,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -19,7 +18,7 @@ import (
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 	"github.com/dvzrio/nektar/internal/allocator"
-	"github.com/dvzrio/nektar/internal/awsclient"
+	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
 )
 
 const peersPerAttachment = 4
@@ -36,7 +35,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		l := &leases.Items[i]
 		if l.Spec.GatewayRef == gatewayRef(g) {
 			if owned[l.Spec.NodeRef.UID] != nil {
-				return awsclient.ErrConflict
+				return tgwconnect.ErrConflict
 			}
 			owned[l.Spec.NodeRef.UID] = l
 			g.Status.LastAssignmentGeneration = max(g.Status.LastAssignmentGeneration, l.Spec.AssignmentGeneration)
@@ -95,7 +94,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			if a == nil {
 				return errUncertain
 			}
-			g.Status.Attachments[i].ID = aws.ToString(a.TransitGatewayAttachmentId)
+			g.Status.Attachments[i].ID = a.ID
 			return errPending
 		}
 		counts[ref.ID] = 0
@@ -103,7 +102,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	for _, l := range owned {
 		id := l.Spec.ConnectAttachmentID
 		if _, ok := counts[id]; !ok || l.Spec.Scope != inv.Scope {
-			return awsclient.ErrConflict
+			return tgwconnect.ErrConflict
 		}
 		counts[id]++
 	}
@@ -111,7 +110,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	for i, ref := range g.Status.Attachments {
 		if ref.Retiring {
 			if counts[ref.ID] != 0 {
-				return awsclient.ErrConflict
+				return tgwconnect.ErrConflict
 			}
 			return r.removeAttachment(ctx, g, inv, found, i)
 		}
@@ -191,28 +190,9 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	}
 
 	retiring, need := nextStep(nodes, owned, services)
-	// Balance new peers without migrating established tunnels. Check both
-	// reserved and observed capacity, including peers we do not own.
-	free, least, target := 0, peersPerAttachment, ""
-	for i, ref := range g.Status.Attachments {
-		a := found[ref.Token]
-		if blocked == nil && counts[ref.ID] == 0 && (need == 0 || (a != nil && (a.State == "deleting" || a.State == "deleted"))) {
-			return r.removeAttachment(ctx, g, inv, found, i)
-		}
-		if a == nil {
-			return errUncertain
-		}
-		if a.State == "pending" {
-			return errPending
-		}
-		if a.State != "available" {
-			return fmt.Errorf("attachment is %s", a.State)
-		}
-		used := max(counts[ref.ID], inv.Count(ref.ID))
-		free += max(0, peersPerAttachment-used)
-		if used < least {
-			least, target = used, ref.ID
-		}
+	free, target, err := r.balanceAttachments(ctx, g, inv, found, counts, need, blocked == nil)
+	if err != nil {
+		return err
 	}
 
 	// Reconcile existing reservations before asking for additional capacity.
@@ -222,13 +202,13 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	for _, n := range nodes {
 		if l := owned[n.UID]; l != nil {
 			if l.DeletionTimestamp != nil || !controllerutil.ContainsFinalizer(l, finalizer) {
-				return awsclient.ErrConflict
+				return tgwconnect.ErrConflict
 			}
 			if err = r.peer(ctx, g, inv, l, n, services, &configs); errors.Is(err, errBGPConflict) {
 				// One conflicting Cilium object must not prevent other
 				// assignments from refreshing their Service selection.
 				conflict, err = err, nil
-			} else if awsclient.Rejection(err) == "CapacityBlocked" && !l.Status.Creating && l.Status.ConnectPeerID == "" {
+			} else if tgwconnect.Rejection(err) == "CapacityBlocked" && !l.Status.Creating && l.Status.ConnectPeerID == "" {
 				rejected = l.Spec.ConnectAttachmentID
 				break
 			} else if err != nil {
@@ -247,7 +227,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			err = r.addAttachment(ctx, g)
 		}
 	}
-	capacityBlocked := errors.Is(err, allocator.ErrExhausted) || awsclient.Rejection(err) == "CapacityBlocked"
+	capacityBlocked := errors.Is(err, allocator.ErrExhausted) || tgwconnect.Rejection(err) == "CapacityBlocked"
 	// A changed primary address invalidates the immutable peer. Use spare
 	// capacity first and let other peers refresh while its cleanup waits.
 	if changed != nil && (need == 0 || blocked != nil || capacityBlocked) {
@@ -286,6 +266,36 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	}
 	g.Status.LastAssignmentGeneration = next.Spec.AssignmentGeneration
 	return errPending
+}
+
+// Balance new peers without migrating established tunnels. Count reserved
+// slots and observed peers, including peers we do not own.
+func (r *reconciler) balanceAttachments(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory,
+	found map[string]*tgwconnect.Attachment, counts map[string]int, need int, canRetire bool,
+) (int, string, error) {
+	free, least, target := 0, peersPerAttachment, ""
+	for i, ref := range g.Status.Attachments {
+		a := found[ref.Token]
+		retiring := a != nil && (a.State == "deleting" || a.State == "deleted")
+		if canRetire && counts[ref.ID] == 0 && (need == 0 || retiring) {
+			return 0, "", r.removeAttachment(ctx, g, inv, found, i)
+		}
+		if a == nil {
+			return 0, "", errUncertain
+		}
+		if a.State == "pending" {
+			return 0, "", errPending
+		}
+		if a.State != "available" {
+			return 0, "", fmt.Errorf("attachment is %s", a.State)
+		}
+		used := max(counts[ref.ID], inv.Count(ref.ID))
+		free += max(0, peersPerAttachment-used)
+		if used < least {
+			least, target = used, ref.ID
+		}
+	}
+	return free, target, nil
 }
 
 func disruptiveCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, attachment string) *api.NektarAddressLease {
@@ -377,7 +387,7 @@ func retirementCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAd
 
 // Check the whole pool before creating a billable attachment. Commit only
 // the next reservation so concurrent Gateways race on the Kubernetes name.
-func nextLease(g *api.NektarGateway, nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, leases []api.NektarAddressLease, inv *awsclient.Inventory, need int) (*api.NektarAddressLease, error) {
+func nextLease(g *api.NektarGateway, nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, leases []api.NektarAddressLease, inv *tgwconnect.Inventory, need int) (*api.NektarAddressLease, error) {
 	blocks, err := inv.Networks()
 	if err != nil {
 		return nil, err
@@ -417,7 +427,7 @@ func (r *reconciler) addAttachment(ctx context.Context, g *api.NektarGateway) er
 		return err
 	}
 	id, err := r.cloud.CreateAttachment(ctx, g, token)
-	if awsclient.Rejected(err) {
+	if tgwconnect.Rejected(err) {
 		g.Status.Attachments = g.Status.Attachments[:i]
 	} else {
 		g.Status.Attachments[i].ID = id
@@ -431,7 +441,15 @@ func (r *reconciler) addAttachment(ctx context.Context, g *api.NektarGateway) er
 	return errPending
 }
 
-func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awsclient.Inventory, l *api.NektarAddressLease, n *corev1.Node, services []service, configs *unstructured.UnstructuredList) error {
+func (r *reconciler) recordPeer(ctx context.Context, l *api.NektarAddressLease, p *tgwconnect.Peer) error {
+	l.Status = api.AddressLeaseStatus{ConnectPeerID: p.ID, TransitGatewayOuterAddress: p.OuterAddress}
+	if err := r.Status().Update(ctx, l); err != nil {
+		return err
+	}
+	return errPending
+}
+
+func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory, l *api.NektarAddressLease, n *corev1.Node, services []service, configs *unstructured.UnstructuredList) error {
 	p, err := r.cloud.Peer(inv, g, l)
 	if err != nil {
 		return err
@@ -459,7 +477,7 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awscli
 		}
 		id, err := r.cloud.CreatePeer(ctx, g, l)
 		// A returned ID can still be invisible. Clear Creating on discovery.
-		l.Status.Creating = !awsclient.Rejected(err)
+		l.Status.Creating = !tgwconnect.Rejected(err)
 		l.Status.ConnectPeerID = id
 		if save := r.Status().Update(ctx, l); save != nil {
 			return save
@@ -470,11 +488,7 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awscli
 		return errPending
 	}
 	if l.Status.TransitGatewayOuterAddress == "" {
-		l.Status = api.AddressLeaseStatus{ConnectPeerID: aws.ToString(p.TransitGatewayConnectPeerId), TransitGatewayOuterAddress: aws.ToString(p.ConnectPeerConfiguration.TransitGatewayAddress)}
-		if err := r.Status().Update(ctx, l); err != nil {
-			return err
-		}
-		return errPending
+		return r.recordPeer(ctx, l, p)
 	}
 	if p.State != "available" {
 		if p.State == "pending" {
@@ -482,7 +496,7 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awscli
 		}
 		return fmt.Errorf("peer is %s", p.State)
 	}
-	spec, err := awsclient.Assignment(g, n, *p, l.Spec.AssignmentGeneration)
+	spec, err := p.Assignment(g, n, l.Spec.AssignmentGeneration)
 	if err != nil {
 		return err
 	}
@@ -503,7 +517,7 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *awscli
 		spec.DesiredState = t.Spec.DesiredState
 	}
 	if !reflect.DeepEqual(t.Spec, spec) || !controllerutil.ContainsFinalizer(&t, finalizer) {
-		return awsclient.ErrConflict
+		return tgwconnect.ErrConflict
 	}
 	if !t.DeletionTimestamp.IsZero() {
 		if err := r.withdraw(ctx, l, false); err != nil {

@@ -1,4 +1,4 @@
-package awsclient
+package tgwconnect
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 )
@@ -24,7 +25,7 @@ func TestAmbiguousCreateIsNeverRetriedBySDK(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer srv.Close()
-	c := New(aws.Config{Region: "eu-west-1", BaseEndpoint: aws.String(srv.URL), Credentials: aws.AnonymousCredentials{}, RetryMaxAttempts: 3}, "cluster")
+	c := newClient(aws.Config{Region: "eu-west-1", BaseEndpoint: aws.String(srv.URL), Credentials: aws.AnonymousCredentials{}, RetryMaxAttempts: 3}, "cluster", 15*time.Second)
 	g := &api.NektarGateway{}
 	if _, err := c.CreateAttachment(t.Context(), g, "one"); err == nil || Rejected(err) {
 		t.Fatalf("expected unknown outcome: %v", err)
@@ -92,7 +93,7 @@ func TestAttachmentRecoveryRequiresFullIdentity(t *testing.T) {
 	b.Tags = c.tags(g, nil, "two")
 	b.TransitGatewayAttachmentId = aws.String("second")
 	i := Inventory{attachments: []types.TransitGatewayConnect{b, a}}
-	if match, err := c.Attachments(&i, g); err != nil || match["one"] == nil || match["two"] == nil || aws.ToString(match["one"].TransitGatewayAttachmentId) != "attachment" || aws.ToString(match["two"].TransitGatewayAttachmentId) != "second" {
+	if match, err := c.Attachments(&i, g); err != nil || match["one"] == nil || match["two"] == nil || match["one"].ID != "attachment" || match["two"].ID != "second" {
 		t.Fatalf("could not recover attachments: %v", err)
 	}
 	i.attachments[0].Tags = a.Tags
@@ -178,5 +179,20 @@ func TestAssignmentTagLimit(t *testing.T) {
 	tags := c.tags(g, l, "")
 	if got := tag(tags, "assignment"); len(got) > 256 || !strings.HasPrefix(got, "sha256:") || !matches(tags, c.tags(g, l, "")) {
 		t.Fatalf("unstable or oversized tag %q", got)
+	}
+}
+
+func TestRejection(t *testing.T) {
+	for code, reason := range map[string]string{
+		"UnauthorizedOperation":                  "AWSAccessDenied",
+		"RequestLimitExceeded":                   "AWSRateLimited",
+		"TransitGatewayConnectPeerLimitExceeded": "CapacityBlocked",
+		"TransitGatewayAttachmentLimitExceeded":  "CapacityBlocked",
+		"InternalError":                          "",
+	} {
+		err := &smithy.GenericAPIError{Code: code}
+		if Rejection(err) != reason || Rejected(err) != (reason != "") {
+			t.Fatal(code)
+		}
 	}
 }

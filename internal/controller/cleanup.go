@@ -5,8 +5,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -14,7 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
-	"github.com/dvzrio/nektar/internal/awsclient"
+	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
 )
 
 const replacementGrace = 30 * time.Second
@@ -42,20 +40,16 @@ func (r *reconciler) lostNode(ctx context.Context, l *api.NektarAddressLease) (b
 	return node.UID != l.Spec.NodeRef.UID, nil
 }
 
-func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv *awsclient.Inventory, l *api.NektarAddressLease) error {
+func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory, l *api.NektarAddressLease) error {
 	p, err := r.cloud.Peer(inv, g, l)
 	if err != nil {
 		return err
 	}
-	if p != nil && l.Status.Creating {
-		l.Status = api.AddressLeaseStatus{ConnectPeerID: aws.ToString(p.TransitGatewayConnectPeerId), TransitGatewayOuterAddress: aws.ToString(p.ConnectPeerConfiguration.TransitGatewayAddress)}
-		if err := r.Status().Update(ctx, l); err != nil {
-			return err
-		}
-		return errPending
-	}
 	if l.Status.Creating {
-		return errUncertain
+		if p == nil {
+			return errUncertain
+		}
+		return r.recordPeer(ctx, l, p)
 	}
 	if g.DeletionTimestamp == nil && !l.Status.Draining {
 		l.Status.Draining = true
@@ -91,7 +85,7 @@ func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv 
 			return errPending
 		}
 		if p.State != "available" || l.Status.ConnectPeerID == "" {
-			return awsclient.ErrConflict
+			return tgwconnect.ErrConflict
 		}
 		if err := r.cloud.DeletePeer(ctx, l.Status.ConnectPeerID); err != nil {
 			return err
@@ -109,7 +103,7 @@ func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv 
 	return errPending
 }
 
-func (r *reconciler) removeAttachment(ctx context.Context, g *api.NektarGateway, inv *awsclient.Inventory, found map[string]*types.TransitGatewayConnect, index int) error {
+func (r *reconciler) removeAttachment(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory, found map[string]*tgwconnect.Attachment, index int) error {
 	ref := g.Status.Attachments[index]
 	id, a := ref.ID, found[ref.Token]
 	if a == nil {
@@ -134,7 +128,7 @@ func (r *reconciler) removeAttachment(ctx context.Context, g *api.NektarGateway,
 		return errPending
 	}
 	if a.State != "available" || inv.Count(id) != 0 {
-		return awsclient.ErrConflict
+		return tgwconnect.ErrConflict
 	}
 	if !ref.Retiring {
 		g.Status.Attachments[index].Retiring = true
@@ -161,7 +155,7 @@ func (r *reconciler) removeHost(ctx context.Context, l *api.NektarAddressLease, 
 		t.Spec.AssignmentGeneration != l.Spec.AssignmentGeneration || t.Spec.GRE.InsideCIDR != l.Spec.InsideCIDR ||
 		t.Spec.AWS.ConnectPeerID != l.Status.ConnectPeerID || t.Spec.AWS.ConnectAttachmentID != l.Spec.ConnectAttachmentID ||
 		t.Spec.AWS.ApplianceOuterAddress != l.Spec.ApplianceOuterAddress || t.Spec.AWS.TransitGatewayOuterAddress != l.Status.TransitGatewayOuterAddress {
-		return awsclient.ErrConflict
+		return tgwconnect.ErrConflict
 	}
 	switch {
 	case t.Spec.DesiredState != "Absent":

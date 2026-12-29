@@ -1,5 +1,5 @@
-// Package awsclient manages Transit Gateway Connect resources.
-package awsclient
+// Package tgwconnect manages Transit Gateway Connect resources.
+package tgwconnect
 
 import (
 	"fmt"
@@ -23,7 +23,8 @@ func tag(tags []types.Tag, name string) string {
 }
 
 // Assignment uses the two neighbors returned by EC2, independent of their order.
-func Assignment(g *api.NektarGateway, n *corev1.Node, p types.TransitGatewayConnectPeer, generation int64) (api.TunnelSpec, error) {
+func (peer *Peer) Assignment(g *api.NektarGateway, n *corev1.Node, generation int64) (api.TunnelSpec, error) {
+	p := peer.raw
 	var spec api.TunnelSpec
 	c := p.ConnectPeerConfiguration
 	if c == nil || c.Protocol != "gre" || len(c.InsideCidrBlocks) != 1 || len(c.BgpConfigurations) != 2 || aws.ToString(p.TransitGatewayConnectPeerId) == "" {

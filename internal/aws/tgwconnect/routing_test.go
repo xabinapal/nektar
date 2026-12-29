@@ -1,4 +1,4 @@
-package awsclient
+package tgwconnect
 
 import (
 	"fmt"
@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 
@@ -45,7 +46,7 @@ func TestObserveTables(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 			}
 		}))
-		c := New(aws.Config{Region: "eu-west-1", BaseEndpoint: aws.String(srv.URL), Credentials: aws.AnonymousCredentials{}}, "cluster")
+		c := newClient(aws.Config{Region: "eu-west-1", BaseEndpoint: aws.String(srv.URL), Credentials: aws.AnonymousCredentials{}}, "cluster", 15*time.Second)
 		ref := api.AttachmentStatus{ID: "owned"}
 		stable, err := c.ObserveTables(t.Context(), "tgw", &ref)
 		srv.Close()

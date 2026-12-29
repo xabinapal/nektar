@@ -9,7 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
-	"github.com/dvzrio/nektar/internal/awsclient"
+	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
 )
 
 func TestLiveRouteCounts(t *testing.T) {
@@ -73,7 +73,7 @@ func TestRollingReplacement(t *testing.T) {
 func TestOneSpareHandoff(t *testing.T) {
 	g, nodes := cluster()
 	g.Spec.AWS.InsidePool = "169.254.0.0/27" // Three usable /29s.
-	inv := &awsclient.Inventory{Scope: "test"}
+	inv := &tgwconnect.Inventory{Scope: "test"}
 	services := []service{localService(0, 3), localService(1, 3), localService(2)}
 	for _, first := range []int{2, 3} {
 		want := []*corev1.Node{&nodes[first], &nodes[5-first]}
