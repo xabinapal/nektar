@@ -245,7 +245,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 				if approved(l, "allow-disruption") {
 					return r.removeLease(ctx, g, inv, l)
 				}
-				return fmt.Errorf("%w: %w on %s (lease %s)", errDisruption, errTransport, l.Spec.NodeRef.Name, l.Name)
+				return fmt.Errorf("%w: %w on %s (lease %s)", errDisruption, reason, l.Spec.NodeRef.Name, l.Name)
 			}
 		}
 		return blocked
@@ -460,7 +460,7 @@ func nextLease(g *api.NektarGateway, successors []*corev1.Node, leases []api.Nek
 	var holders []api.AddressLeaseSpec
 	for _, n := range successors {
 		want := reservation(g, n, inv)
-		if err := reservationConflict(want, nil, leases); err != nil {
+		if err := reservationConflict(want, nil, leases, inv); err != nil {
 			return nil, err
 		}
 		holders = append(holders, want)
@@ -544,7 +544,7 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwcon
 		if err := r.reader.List(ctx, &fresh); err != nil {
 			return err
 		}
-		if err := reservationConflict(l.Spec, l, fresh.Items); err != nil {
+		if err := reservationConflict(l.Spec, l, fresh.Items, inv); err != nil {
 			return err
 		}
 		if err := r.bgp.CanAdd(ctx, n, &cilium.Selectors{}); err != nil {

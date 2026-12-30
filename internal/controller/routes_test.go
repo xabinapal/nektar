@@ -7,7 +7,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
-	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
 	"github.com/dvzrio/nektar/internal/services"
 )
 
@@ -46,7 +45,7 @@ func TestOneSpareHandoff(t *testing.T) {
 	g, nodes := cluster()
 	g.Spec.AWS.TransitGatewayConnect.InsidePool = "169.254.0.0/27" // Three usable /29s.
 	g.Spec.ReturnCIDRs = api.IPv4Networks{"10.20.0.0/16"}
-	inv := &tgwconnect.Inventory{Scope: "account/region/a", VPCID: "vpc"}
+	inv := sharedInventory("account/region/a")
 	for _, shared := range []bool{false, true} {
 		for _, first := range []int{2, 3} {
 			rows := []services.Resolved{localService(0, 3), localService(1, 3), localService(2)}
@@ -57,6 +56,7 @@ func TestOneSpareHandoff(t *testing.T) {
 				rows = []services.Resolved{localService(0, 2), localService(1, 3)}
 				b := reservation(&g, &nodes[2], inv)
 				b.Scope, b.GatewayRef.UID, b.InsideCIDR = "account/region/b", "other", "169.254.0.24/29"
+				b.TransitGatewayCIDRs = inv.OuterCIDRs(b.Scope)
 				b.ReturnCIDRs = api.IPv4Networks{"10.40.0.0/16"}
 				sibling = []api.NektarAddressLease{{Spec: b}}
 			}

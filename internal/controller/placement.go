@@ -117,13 +117,13 @@ func reservation(g *api.NektarGateway, n *corev1.Node, inv *tgwconnect.Inventory
 	return api.AddressLeaseSpec{
 		Scope: inv.Scope, GatewayRef: gatewayRef(g), NodeRef: api.NodeReference{Name: n.Name, UID: n.UID},
 		AssignmentGeneration: g.Status.LastAssignmentGeneration + 1, LocalASN: g.Spec.BGP.LocalASN,
-		ApplianceOuterAddress: internalIP(n), VPCID: inv.VPCID, TransitGatewayCIDRs: inv.OuterCIDRs(), ReturnCIDRs: g.Spec.ReturnCIDRs,
+		ApplianceOuterAddress: internalIP(n), VPCID: inv.VPCID, TransitGatewayCIDRs: inv.OuterCIDRs(inv.Scope), ReturnCIDRs: g.Spec.ReturnCIDRs,
 	}
 }
 
 // Different TGWs can share a host, but neither a reused name nor a reused
 // address can inherit another node's cloud or Linux resources.
-func incompatible(a, b api.AddressLeaseSpec) error {
+func incompatible(a, b api.AddressLeaseSpec, inv *tgwconnect.Inventory) error {
 	if a.NodeRef.UID != b.NodeRef.UID {
 		if a.NodeRef.Name == b.NodeRef.Name || a.ApplianceOuterAddress == b.ApplianceOuterAddress {
 			return errPlacement
@@ -143,11 +143,33 @@ func incompatible(a, b api.AddressLeaseSpec) error {
 	if err != nil {
 		return errPlacement
 	}
-	// All four sets must be mutually disjoint. The link-local space is
-	// reserved for the individual /29s chosen separately by the allocator.
-	networks := slices.Concat(a.ReturnCIDRs, b.ReturnCIDRs, a.TransitGatewayCIDRs, b.TransitGatewayCIDRs)
-	if _, err := networks.Prefixes(netip.PrefixFrom(local, 32), netip.MustParsePrefix("169.254.0.0/16")); err != nil {
+	excluded := []netip.Prefix{netip.PrefixFrom(local, 32), netip.MustParsePrefix("169.254.0.0/16")}
+	routes, err := slices.Concat(a.ReturnCIDRs, b.ReturnCIDRs).Prefixes(excluded...)
+	if err != nil {
 		return errRoutes
+	}
+	excluded = append(excluded, routes...)
+	// A gateway's live blocks may contain its own reservation. Both must
+	// be disjoint from the other gateway and all return networks.
+	for _, s := range []api.AddressLeaseSpec{a, b} {
+		held, err := s.TransitGatewayCIDRs.Prefixes(excluded...)
+		if err != nil {
+			return errRoutes
+		}
+		if inv != nil {
+			blocks := inv.Underlays[s.Scope]
+			if len(blocks) == 0 {
+				// The final lease read found a new holder. Refresh inventory.
+				return errPending
+			}
+			for _, block := range blocks {
+				if slices.ContainsFunc(excluded, block.Overlaps) {
+					return errRoutes
+				}
+			}
+			excluded = append(excluded, blocks...)
+		}
+		excluded = append(excluded, held...)
 	}
 	return nil
 }
@@ -161,16 +183,39 @@ func earlier(a, b *api.NektarAddressLease) bool {
 		a.CreationTimestamp.Equal(&b.CreationTimestamp) && a.UID < b.UID
 }
 
+// Until EC2 assigns an endpoint, any address in the reservation is possible.
+// Afterwards only the assigned address is a permanent claim on the host.
+func reserved(l *api.NektarAddressLease) api.AddressLeaseSpec {
+	s := l.Spec
+	if ip := l.Status.TransitGatewayOuterAddress; ip != "" {
+		s.TransitGatewayCIDRs = api.IPv4Networks{ip + "/32"}
+	}
+	return s
+}
+
 // A leader change can leave two tentative reservations. Protect any
 // possibly sent create before comparing creation time and UID.
-func reservationConflict(want api.AddressLeaseSpec, current *api.NektarAddressLease, leases []api.NektarAddressLease) error {
+func reservationConflict(want api.AddressLeaseSpec, current *api.NektarAddressLease, leases []api.NektarAddressLease, inv *tgwconnect.Inventory) error {
+	if current != nil {
+		if current.Spec.VPCID != want.VPCID || !slices.Equal(current.Spec.ReturnCIDRs, want.ReturnCIDRs) {
+			return tgwconnect.ErrConflict
+		}
+		if ip := current.Status.TransitGatewayOuterAddress; inv != nil && ip != "" && !inv.Covers(ip) {
+			return fmt.Errorf("%w: %s is outside the transit gateway CIDRs", errTransport, ip)
+		}
+		want = reserved(current)
+	}
 	members := 0
 	for i := range leases {
 		other := &leases[i]
 		if current != nil && other.UID == current.UID {
 			continue
 		}
-		err := incompatible(want, other.Spec)
+		claim := other.Spec
+		if claim.NodeRef == want.NodeRef {
+			claim = reserved(other)
+		}
+		err := incompatible(want, claim, inv)
 		if current != nil && !claimed(other) {
 			if claimed(current) {
 				continue
@@ -183,6 +228,9 @@ func reservationConflict(want api.AddressLeaseSpec, current *api.NektarAddressLe
 				}
 				continue
 			}
+		}
+		if errors.Is(err, errRoutes) {
+			return fmt.Errorf("%w on node %s between gateways %s and %s", err, want.NodeRef.Name, want.GatewayRef.Name, claim.GatewayRef.Name)
 		}
 		if err != nil {
 			return err
@@ -248,23 +296,21 @@ func (r *reconciler) exclusions(ctx context.Context, g *api.NektarGateway, inv *
 	if err != nil {
 		return nil, err
 	}
+	for i := range leases {
+		s := &leases[i].Spec
+		if _, ok := providers[s.ApplianceOuterAddress]; ok && s.VPCID == inv.VPCID {
+			if err := r.cloud.InspectUnderlay(ctx, inv, s.Scope); err != nil {
+				return nil, err
+			}
+		}
+	}
 	blocked := make(map[types.UID]error)
 	for _, n := range candidates {
 		l := owned[n.UID]
 		want := reservation(g, n, inv)
-		// Check the actual claim on a shared node. A changed TGW block
-		// belongs to a replacement, which must pass its own checks.
-		claim := want
-		if l != nil {
-			claim = l.Spec
-		}
-		reason := reservationConflict(claim, l, leases)
+		reason := reservationConflict(want, l, leases, inv)
 		if reason == nil {
 			switch {
-			case l != nil && (!slices.Equal(l.Spec.ReturnCIDRs, want.ReturnCIDRs) || l.Spec.VPCID != want.VPCID):
-				reason = tgwconnect.ErrConflict
-			case l != nil && !slices.Equal(l.Spec.TransitGatewayCIDRs, want.TransitGatewayCIDRs):
-				reason = errTransport
 			case verified[want.ApplianceOuterAddress] == tgwconnect.Unverified:
 				reason = errPlacement
 			case verified[want.ApplianceOuterAddress] == tgwconnect.OutsideTransport:

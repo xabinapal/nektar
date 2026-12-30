@@ -137,9 +137,14 @@ func (c *Client) Peer(i *Inventory, g *api.NektarGateway, l *api.NektarAddressLe
 		cfg := p.ConnectPeerConfiguration
 		if found != nil || id == "" || (recorded != "" && id != recorded) || !matches(p.Tags, want) ||
 			aws.ToString(p.TransitGatewayAttachmentId) != l.Spec.ConnectAttachmentID || cfg == nil || cfg.Protocol != "gre" ||
-			aws.ToString(cfg.PeerAddress) != l.Spec.ApplianceOuterAddress || len(cfg.InsideCidrBlocks) != 1 || cfg.InsideCidrBlocks[0] != l.Spec.InsideCIDR ||
-			!i.gatewayAddress(aws.ToString(cfg.TransitGatewayAddress)) ||
-			(l.Status.TransitGatewayOuterAddress != "" && l.Status.TransitGatewayOuterAddress != aws.ToString(cfg.TransitGatewayAddress)) {
+			aws.ToString(cfg.PeerAddress) != l.Spec.ApplianceOuterAddress || len(cfg.InsideCidrBlocks) != 1 || cfg.InsideCidrBlocks[0] != l.Spec.InsideCIDR {
+			return nil, ErrConflict
+		}
+		// A recorded peer must remain identifiable for cleanup even if its
+		// address is no longer eligible for publication.
+		outer := aws.ToString(cfg.TransitGatewayAddress)
+		ip := l.Status.TransitGatewayOuterAddress
+		if (ip == "" && !i.Covers(outer)) || (ip != "" && (recorded != id || ip != outer)) {
 			return nil, ErrConflict
 		}
 		if len(cfg.BgpConfigurations) == 0 {
@@ -150,7 +155,7 @@ func (c *Client) Peer(i *Inventory, g *api.NektarGateway, l *api.NektarAddressLe
 				return nil, ErrConflict
 			}
 		}
-		found = &Peer{ID: id, State: string(p.State), OuterAddress: aws.ToString(cfg.TransitGatewayAddress), raw: p}
+		found = &Peer{ID: id, State: string(p.State), OuterAddress: outer, raw: p}
 	}
 	return found, nil
 }

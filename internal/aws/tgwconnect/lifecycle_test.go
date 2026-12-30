@@ -133,7 +133,7 @@ func TestPeerRecoveryRequiresFullIdentity(t *testing.T) {
 		},
 	}
 	checkTags(t, p.Tags, "uid", "assignment", "lease")
-	i := Inventory{ASN: 64512, cidrs: []netip.Prefix{netip.MustParsePrefix("10.1.0.0/24")}, peers: []types.TransitGatewayConnectPeer{p}}
+	i := Inventory{Scope: "tgw", ASN: 64512, Underlays: map[string][]netip.Prefix{"tgw": {netip.MustParsePrefix("10.1.0.0/24")}}, peers: []types.TransitGatewayConnectPeer{p}}
 	match, err := c.Peer(&i, g, l)
 	if err != nil || match == nil || !i.ApplianceInUse("10.0.0.1", nil) || i.ApplianceInUse("10.0.0.1", match) {
 		t.Fatalf("could not recover peer: %v", err)
@@ -161,9 +161,14 @@ func TestPeerRecoveryRequiresFullIdentity(t *testing.T) {
 	l.Status.ConnectPeerID = "other"
 	conflict()
 	l.Status.ConnectPeerID = "peer"
+	i.Underlays[i.Scope] = []netip.Prefix{netip.MustParsePrefix("10.2.0.0/24")}
+	conflict() // Never adopt an endpoint outside the current blocks.
 	l.Status.TransitGatewayOuterAddress = "10.1.0.2"
 	conflict()
 	l.Status.TransitGatewayOuterAddress = "10.1.0.1"
+	if match, err := c.Peer(&i, g, l); err != nil || match == nil {
+		t.Fatalf("cannot retire the recorded peer after a block change: %v", err)
+	}
 	i.peers[0].ConnectPeerConfiguration.InsideCidrBlocks[0] = "169.254.100.8/29"
 	conflict()
 	i.peers[0].ConnectPeerConfiguration.InsideCidrBlocks[0] = l.Spec.InsideCIDR

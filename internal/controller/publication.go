@@ -67,7 +67,7 @@ func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, leases 
 			return ref.ID == l.Spec.ConnectAttachmentID && !tablesMatch(ref, g.Spec.AWS.TransitGatewayConnect.RouteTables)
 		})
 		if invalid == nil && l.Status.Published && !l.Status.Draining && l.Status.UnavailableSince == nil && !drift && ready &&
-			reservationConflict(l.Spec, l, leases) == nil && (host.node == nil || selector.Matches(labels.Set(host.node.Labels))) {
+			reservationConflict(l.Spec, l, leases, nil) == nil && (host.node == nil || selector.Matches(labels.Set(host.node.Labels))) {
 			keep = snapshot.retained(g.Spec.Services, l.Spec.NodeRef.Name, u.Admitted)
 			if len(keep) > 0 && host.node != nil && host.tunnel != nil {
 				up, err := r.bgp.HasSession(ctx, host.node, l, host.tunnel, configs)

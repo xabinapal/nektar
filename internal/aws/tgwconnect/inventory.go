@@ -23,16 +23,68 @@ type Inventory struct {
 	Cluster     string
 	ASN         int64
 	VPCID       string
+	Underlays   map[string][]netip.Prefix
 	owner       string
 	subnets     []string
-	cidrs       []netip.Prefix
 	attachments []types.TransitGatewayConnect
 	peers       []types.TransitGatewayConnectPeer
 }
 
+func (c *Client) gateway(ctx context.Context, id string) (*Inventory, error) {
+	gateways, err := c.ec2.DescribeTransitGateways(ctx, &ec2.DescribeTransitGatewaysInput{TransitGatewayIds: []string{id}})
+	if err != nil {
+		return nil, err
+	}
+	if len(gateways.TransitGateways) != 1 {
+		return nil, fmt.Errorf("missing transit gateway %s", id)
+	}
+	t := gateways.TransitGateways[0]
+	inv := &Inventory{Cluster: c.cluster, owner: aws.ToString(t.OwnerId)}
+	if t.State != "available" || t.Options == nil || aws.ToString(t.TransitGatewayId) != id || inv.owner == "" {
+		return nil, fmt.Errorf("expected available transit gateway %s", id)
+	}
+	inv.Scope = inv.owner + "/" + c.region + "/" + id
+	inv.ASN = aws.ToInt64(t.Options.AmazonSideAsn)
+	var blocks []netip.Prefix
+	for _, block := range t.Options.TransitGatewayCidrBlocks {
+		p, err := netip.ParsePrefix(block)
+		if err != nil || p != p.Masked() {
+			return nil, ErrConflict
+		}
+		if p.Addr().Is4() {
+			blocks = append(blocks, p)
+		}
+	}
+	if len(blocks) == 0 || inv.ASN == 0 {
+		return nil, fmt.Errorf("transit gateway requires a CIDR and ASN")
+	}
+	inv.Underlays = map[string][]netip.Prefix{inv.Scope: blocks}
+	return inv, nil
+}
+
+// InspectUnderlay reads each additional TGW on candidate nodes only once.
+func (c *Client) InspectUnderlay(ctx context.Context, inv *Inventory, scope string) error {
+	if inv.Underlays[scope] != nil {
+		return nil
+	}
+	id, ok := strings.CutPrefix(scope, inv.owner+"/"+c.region+"/")
+	if !ok {
+		return ErrConflict
+	}
+	other, err := c.gateway(ctx, id)
+	if err != nil {
+		return err
+	}
+	if other.Scope != scope {
+		return ErrConflict
+	}
+	inv.Underlays[scope] = other.Underlays[scope]
+	return nil
+}
+
 func (c *Client) Inspect(ctx context.Context, g *api.NektarGateway) (*Inventory, error) {
 	spec := g.Spec.AWS.TransitGatewayConnect
-	gateways, err := c.ec2.DescribeTransitGateways(ctx, &ec2.DescribeTransitGatewaysInput{TransitGatewayIds: []string{spec.TransitGatewayID}})
+	inv, err := c.gateway(ctx, spec.TransitGatewayID)
 	if err != nil {
 		return nil, err
 	}
@@ -40,29 +92,14 @@ func (c *Client) Inspect(ctx context.Context, g *api.NektarGateway) (*Inventory,
 	if err != nil {
 		return nil, err
 	}
-	if len(gateways.TransitGateways) != 1 || len(transports.TransitGatewayVpcAttachments) != 1 {
-		return nil, fmt.Errorf("missing transit gateway or VPC transport")
+	if len(transports.TransitGatewayVpcAttachments) != 1 {
+		return nil, fmt.Errorf("missing VPC transport")
 	}
-	t, v := gateways.TransitGateways[0], transports.TransitGatewayVpcAttachments[0]
-	inv := &Inventory{Cluster: c.cluster, owner: aws.ToString(t.OwnerId), VPCID: aws.ToString(v.VpcId), subnets: v.SubnetIds}
-	if t.State != "available" || v.State != "available" || t.Options == nil ||
-		aws.ToString(t.TransitGatewayId) != spec.TransitGatewayID || aws.ToString(v.TransitGatewayId) != spec.TransitGatewayID ||
-		aws.ToString(v.TransitGatewayAttachmentId) != spec.TransportAttachmentID || inv.owner == "" || inv.VPCID == "" || aws.ToString(v.VpcOwnerId) != inv.owner {
+	v := transports.TransitGatewayVpcAttachments[0]
+	inv.VPCID, inv.subnets = aws.ToString(v.VpcId), v.SubnetIds
+	if v.State != "available" || aws.ToString(v.TransitGatewayId) != spec.TransitGatewayID ||
+		aws.ToString(v.TransitGatewayAttachmentId) != spec.TransportAttachmentID || inv.VPCID == "" || aws.ToString(v.VpcOwnerId) != inv.owner {
 		return nil, fmt.Errorf("expected an available same-account VPC attachment on the specified gateway")
-	}
-	inv.Scope = inv.owner + "/" + c.region + "/" + spec.TransitGatewayID
-	inv.ASN = aws.ToInt64(t.Options.AmazonSideAsn)
-	for _, block := range t.Options.TransitGatewayCidrBlocks {
-		p, err := netip.ParsePrefix(block)
-		if err != nil || p != p.Masked() {
-			return nil, ErrConflict
-		}
-		if p.Addr().Is4() {
-			inv.cidrs = append(inv.cidrs, p)
-		}
-	}
-	if len(inv.cidrs) == 0 || inv.ASN == 0 {
-		return nil, fmt.Errorf("transit gateway requires a CIDR and ASN")
 	}
 	pages := ec2.NewDescribeTransitGatewayConnectsPaginator(c.ec2, &ec2.DescribeTransitGatewayConnectsInput{
 		Filters: []types.Filter{{Name: aws.String("transit-gateway-id"), Values: []string{spec.TransitGatewayID}}},
@@ -96,9 +133,9 @@ func (c *Client) Inspect(ctx context.Context, g *api.NektarGateway) (*Inventory,
 }
 
 // OuterCIDRs is the sorted IPv4 underlay recorded with each reservation.
-func (i *Inventory) OuterCIDRs() api.IPv4Networks {
-	blocks := make(api.IPv4Networks, len(i.cidrs))
-	for j, p := range i.cidrs {
+func (i *Inventory) OuterCIDRs(scope string) api.IPv4Networks {
+	blocks := make(api.IPv4Networks, len(i.Underlays[scope]))
+	for j, p := range i.Underlays[scope] {
 		blocks[j] = p.String()
 	}
 	slices.Sort(blocks)
@@ -181,7 +218,7 @@ func (c *Client) VerifyNodes(ctx context.Context, inv *Inventory, providers map[
 
 // Reserve the possible outer addresses before creating an attachment or peer.
 func (i *Inventory) CheckRoutes(spec api.GatewaySpec, nodes []string) error {
-	excluded := slices.Clone(i.cidrs)
+	excluded := slices.Clone(i.Underlays[i.Scope])
 	pool, err := netip.ParsePrefix(spec.AWS.TransitGatewayConnect.InsidePool)
 	if err != nil {
 		return err
@@ -237,7 +274,7 @@ func (i *Inventory) Count(id string) int {
 	return n
 }
 
-func (i *Inventory) gatewayAddress(address string) bool {
+func (i *Inventory) Covers(address string) bool {
 	a, err := netip.ParseAddr(address)
-	return err == nil && slices.ContainsFunc(i.cidrs, func(p netip.Prefix) bool { return p.Contains(a) })
+	return err == nil && slices.ContainsFunc(i.Underlays[i.Scope], func(p netip.Prefix) bool { return p.Contains(a) })
 }
