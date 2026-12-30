@@ -16,8 +16,8 @@ func TestReservations(t *testing.T) {
 			t.Fatalf("reserved /29: %v %v", l, err)
 		}
 	}
-	if _, err := Next("cluster", "169.254.169.240/28", []api.AddressLeaseSpec{holder}, nil, []string{"169.254.169.240/29"}); !errors.Is(err, ErrExhausted) {
-		t.Fatalf("metadata /29: %v", err)
+	if _, err := Next("cluster", "169.254.168.0/22", []api.AddressLeaseSpec{holder}, nil, nil); !errors.Is(err, ErrExhausted) {
+		t.Fatalf("AWS service range: want exhaustion, got %v", err)
 	}
 	const pool = "169.254.100.0/28"
 	a, err := Next("cluster", pool, []api.AddressLeaseSpec{holder}, nil, nil)

@@ -7,11 +7,24 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
 )
 
 var ErrExhausted = errors.New("no free Connect /29 in the gateway pool")
+
+var excluded = []netip.Prefix{
+	// Transit Gateway Connect reservations.
+	netip.MustParsePrefix("169.254.0.0/29"),
+	netip.MustParsePrefix("169.254.1.0/29"),
+	netip.MustParsePrefix("169.254.2.0/29"),
+	netip.MustParsePrefix("169.254.3.0/29"),
+	netip.MustParsePrefix("169.254.4.0/29"),
+	netip.MustParsePrefix("169.254.5.0/29"),
+	// AWS service addresses, including the Connect reservation 169.254.169.248/29.
+	netip.MustParsePrefix("169.254.168.0/22"),
+}
 
 // HostConflict identifies a tentative holder that cannot use a remaining
 // slot because it is already reserved on that host by a different TGW.
@@ -74,10 +87,11 @@ func Next(cluster, pool string, holders []api.AddressLeaseSpec, leases []api.Nek
 		for offset := range size {
 			octets := p.Addr().As4()
 			binary.BigEndian.PutUint16(octets[2:], binary.BigEndian.Uint16(octets[2:])+8*((start[i]+offset)%size))
-			if octets[2] <= 5 && octets[3] == 0 || octets[2] == 169 && octets[3] == 248 {
+			block := netip.PrefixFrom(netip.AddrFrom4(octets), 29)
+			if slices.ContainsFunc(excluded, block.Overlaps) {
 				continue
 			}
-			cidr := netip.PrefixFrom(netip.AddrFrom4(octets), 29).String()
+			cidr := block.String()
 			if seen[cidr] || used[cidr] {
 				continue
 			}
