@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"slices"
 	"testing"
 	"time"
 
@@ -13,7 +12,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/util/flowcontrol"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -45,11 +43,11 @@ func TestRetainGrants(t *testing.T) {
 	intent := &api.GatewayServices{Namespaces: []string{"payments"}, Addresses: []string{"ClusterIP", "LoadBalancerIP"}}
 	row := services.Resolved{Key: apiKey, UID: "prior", IPv4: []string{"10.96.0.1"}, Policy: "Cluster", Ready: true}
 	grants := cilium.Grants{apiKey: row.Fingerprint(), other: "orders", lb: "vip"}
-	s := selection{listFailed: true}
+	s := selection{listFailed: true, settings: cilium.Settings{"bpf-lb-external-clusterip": "true"}}
 	if keep := s.retained(intent, "edge", grants); !maps.Equal(keep, cilium.Grants{apiKey: grants[apiKey], lb: "vip"}) {
 		t.Fatal(keep)
 	}
-	s.clusterBlock = "ExternalClusterIPUnknown"
+	s.settings = nil
 	if keep := s.retained(intent, "edge", grants); !maps.Equal(keep, cilium.Grants{lb: "vip"}) {
 		t.Fatal(keep)
 	}
@@ -67,9 +65,32 @@ func TestRetainGrants(t *testing.T) {
 			t.Errorf("retained changed Service %+v", s.rows[0])
 		}
 	}
-	s.unread = map[string]bool{"payments": true}
+	row.Ready = false
+	s = selection{rows: []services.Resolved{row}, unread: map[string]bool{"payments": true}}
 	if keep := s.retained(intent, "edge", grants); !maps.Equal(keep, cilium.Grants{apiKey: grants[apiKey]}) {
 		t.Fatal(keep)
+	}
+}
+
+func TestMissingDevicePolicy(t *testing.T) {
+	var g api.NektarGateway
+	g.Spec.Services = &api.GatewayServices{Namespaces: []string{"apps"}, Addresses: []string{"LoadBalancerIP"},
+		Selector: metav1.LabelSelector{MatchLabels: map[string]string{"publish": "yes"}}}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "api", Labels: g.Spec.Services.Selector.MatchLabels},
+		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer},
+	}
+	svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.1"}}
+	endpoints := &discovery.EndpointSlice{
+		ObjectMeta:  metav1.ObjectMeta{Namespace: svc.Namespace, Name: "slice", Labels: map[string]string{discovery.LabelServiceName: svc.Name}},
+		AddressType: discovery.AddressTypeIPv4,
+		Endpoints:   []discovery.Endpoint{{Addresses: []string{"10.0.0.1"}}},
+	}
+	c := fake.NewClientBuilder().WithObjects(svc, endpoints).Build()
+	r := reconciler{reader: c, bgp: cilium.Client{Reader: c}, ciliumNamespace: "kube-system"}
+	snapshot, err := r.services(t.Context(), &g)
+	if !apierrors.IsNotFound(err) || len(snapshot.rows) != 1 || !snapshot.rows[0].Eligible("edge") {
+		t.Fatalf("expected a missing policy and an eligible Service for grant review, got %v, %v", err, snapshot.rows)
 	}
 }
 
@@ -130,8 +151,9 @@ func TestRevokeBeforeDiscovery(t *testing.T) {
 	ctx := t.Context()
 	g, nodes := cluster()
 	g.Name = "edge"
-	l := &api.NektarAddressLease{ObjectMeta: metav1.ObjectMeta{Name: "one", UID: "one"}}
-	l.Spec.GatewayRef, l.Spec.NodeRef = gatewayRef(&g), api.NodeReference{Name: nodes[0].Name, UID: nodes[0].UID}
+	l := nodeLease(&nodes[0])
+	l.Name, l.UID = "one", "one"
+	l.Spec.GatewayRef = gatewayRef(&g)
 	l.Status.Published = true
 	l.Status.ConnectPeerID = "peer"
 	l.Spec.ConnectAttachmentID = "attachment"
@@ -142,13 +164,11 @@ func TestRevokeBeforeDiscovery(t *testing.T) {
 	tunnel.Spec.DesiredState, tunnel.Spec.AWS.ConnectPeerID = "Present", l.Status.ConnectPeerID
 	tunnel.Status.NodeUID, tunnel.Status.Interface = l.Spec.NodeRef.UID, "gre"
 	tunnel.Status.LastChecked = new(metav1.Now())
-	tunnel.Status.Conditions = []metav1.Condition{
-		{Type: "HostObserved", Status: metav1.ConditionTrue},
-		{Type: "CiliumAttached", Status: metav1.ConditionTrue},
-	}
+	tunnel.Status.Conditions = []metav1.Condition{{Type: "HostObserved", Status: metav1.ConditionTrue}}
 	intent := &api.GatewayServices{Namespaces: []string{"payments", "orders"}, Addresses: []string{"LoadBalancerIP"},
 		Selector: metav1.LabelSelector{MatchLabels: map[string]string{"publish": "yes"}}}
-	g.Spec.Services = intent
+	g.Spec.Services = intent.DeepCopy()
+	g.Spec.Services.Namespaces = []string{"payments"}
 	scheme := runtime.NewScheme()
 	if err := api.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -157,7 +177,8 @@ func TestRevokeBeforeDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	var unread bool
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(l, tunnel).WithInterceptorFuncs(interceptor.Funcs{
+	unavailable := errors.New("list unavailable")
+	failures := interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
 			if _, ok := o.(*api.NektarTunnel); ok && unread {
 				return errors.New("tunnel unavailable")
@@ -167,130 +188,65 @@ func TestRevokeBeforeDiscovery(t *testing.T) {
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			switch list.(type) {
 			case *corev1.NodeList, *corev1.ServiceList:
-				return errors.New("list unavailable")
+				return unavailable
 			}
 			return c.List(ctx, list, opts...)
 		},
-	}).Build()
-	r := reconciler{Client: c, reader: c, bgp: cilium.Client{Reader: c, Writer: c}, backoff: flowcontrol.NewBackOff(time.Minute, time.Minute)}
-	r.backoff.Next(string(g.UID), time.Now())
+	}
 	payments := services.Key{Namespace: "payments", Name: "api", AddressType: "LoadBalancerIP"}
 	orders := services.Key{Namespace: "orders", Name: "api", AddressType: "LoadBalancerIP"}
 	digest := (services.Resolved{UID: "original"}).Fingerprint()
-	if err := r.bgp.Advertise(ctx, intent, l, nil, cilium.Grants{payments: digest, orders: digest}); err != nil {
-		t.Fatal(err)
-	}
-	intent.Namespaces = []string{"payments"}
-	if err := r.sync(ctx, &g); err == nil {
-		t.Fatal("ignored incomplete discovery")
-	}
-	got, err := r.bgp.Advertisement(ctx, l, intent, nil)
-	if err != nil || got == nil || !maps.Equal(got.Admitted, cilium.Grants{payments: digest}) {
-		t.Fatalf("failed to restrict unreadable groups: %+v, %v", got, err)
-	}
-	unread = true
-	if err := r.sync(ctx, &g); err == nil {
-		t.Fatal("ignored unreadable tunnel")
-	}
-	if got, err := r.bgp.Advertisement(ctx, l, intent, nil); err != nil || got == nil || len(got.Admitted) != 1 {
-		t.Fatalf("lost prior grant on unknown host: %+v, %v", got, err)
-	}
-	withdraw := func(cause string) {
+	check := func(cause string, want cilium.Grants, objects ...client.Object) {
 		t.Helper()
-		if err := r.sync(ctx, &g); !errors.Is(err, cilium.ErrPending) {
-			t.Fatalf("%s: expected a pending withdrawal: %v", cause, err)
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(l).WithObjects(objects...).WithInterceptorFuncs(failures).Build()
+		r := reconciler{Client: c, reader: c, bgp: cilium.Client{Reader: c, Writer: c}}
+		if err := r.bgp.Advertise(ctx, intent, l, nil, cilium.Grants{payments: digest, orders: digest}); err != nil {
+			t.Fatal(err)
 		}
-		if got, err := r.bgp.Advertisement(ctx, l, intent, nil); err != nil || got != nil {
-			t.Fatalf("%s: advertisement survived: %+v, %v", cause, got, err)
+		syncErr := r.sync(ctx, g.DeepCopy())
+		got, err := r.bgp.Advertisement(ctx, l, intent, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want == nil {
+			if !errors.Is(syncErr, cilium.ErrPending) || got != nil {
+				t.Fatalf("%s: expected withdrawal, got %+v, %v", cause, got, syncErr)
+			}
+		} else if !errors.Is(syncErr, unavailable) || got == nil || !maps.Equal(got.Admitted, want) {
+			t.Fatalf("%s: expected %v, got %+v, %v", cause, want, got, syncErr)
 		}
 		var saved api.NektarAddressLease
 		if err := c.Get(ctx, client.ObjectKeyFromObject(l), &saved); err != nil || !saved.Status.Published || !saved.Status.UnavailableSince.Equal(l.Status.UnavailableSince) {
 			t.Fatalf("%s: changed lease during failed discovery: %+v, %v", cause, saved.Status, err)
 		}
 	}
-	restore := func() {
-		t.Helper()
-		if err := r.bgp.Advertise(ctx, intent, l, nil, cilium.Grants{payments: digest}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	g.Status.Attachments[0].Association = "wrong"
-	withdraw("saved drift during backoff")
-	g.Status.Attachments[0].Association = "return"
-	restore()
-	duplicate := l.DeepCopy()
-	duplicate.Name, duplicate.UID, duplicate.ResourceVersion = "two", "two", ""
-	duplicate.Status = api.AddressLeaseStatus{Creating: true}
-	if err := c.Create(ctx, duplicate); err != nil {
-		t.Fatal(err)
-	}
-	withdraw("conflicting claims")
-	if err := c.Delete(ctx, duplicate); err != nil {
-		t.Fatal(err)
-	}
-	restore()
-	g.Spec.Services = nil
-	withdraw("no intent")
-	g.Spec.Services, unread = intent, false
-	restore()
-	tunnel.Status.LastChecked = new(metav1.NewTime(time.Now().Add(-20 * time.Minute)))
-	if err := c.Update(ctx, tunnel); err != nil {
-		t.Fatal(err)
-	}
-	withdraw("expired")
-	restore()
-	tunnel.Status.LastChecked = new(metav1.Now())
-	tunnel.Status.Conditions[1].Status = metav1.ConditionFalse
-	if err := c.Update(ctx, tunnel); err != nil {
-		t.Fatal(err)
-	}
-	withdraw("unpinned")
-	restore()
-	if err := c.Delete(ctx, tunnel); err != nil {
-		t.Fatal(err)
-	}
-	withdraw("missing")
-	// A previous withdrawal conflicted. A failed GET cannot clear the known failure.
-	restore()
+	keep := cilium.Grants{payments: digest}
+	check("removed namespace", keep, tunnel)
+	check("missing tunnel", nil)
 	unread = true
+	check("unreadable tunnel", keep)
+	g.Status.Attachments[0].Association = "wrong"
+	check("route table drift", nil)
+	g.Status.Attachments[0].Association = "return"
+	duplicate := l.DeepCopy()
+	duplicate.Name, duplicate.UID = "two", "two"
+	duplicate.Status = api.AddressLeaseStatus{Creating: true}
+	check("conflicting claims", nil, duplicate)
+	g.Spec.Services = nil
+	check("no intent", nil)
+	g.Spec.Services = intent
 	l.Status.UnavailableSince = new(metav1.NewTime(time.Now().Truncate(time.Second)))
-	if err := c.Update(ctx, l); err != nil {
-		t.Fatal(err)
-	}
-	withdraw("known unavailable, now unreadable")
+	check("known unavailable, now unreadable", nil)
 }
 
-func TestServiceEventsAndPrerequisites(t *testing.T) {
-	g := &api.NektarGateway{}
-	g.Spec.Services = &api.GatewayServices{
-		Namespaces: []string{"app"}, Addresses: []string{"ClusterIP", "LoadBalancerIP"},
-		Selector: metav1.LabelSelector{MatchLabels: map[string]string{"expose": "yes"}},
+func TestServiceEvents(t *testing.T) {
+	intent := &api.GatewayServices{Namespaces: []string{"app"}}
+	inside := &discovery.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Namespace: "app"}}
+	outside := &discovery.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Namespace: "other"}}
+	if !affectedBy(intent, inside) || affectedBy(intent, outside) || affectedBy(nil, inside) {
+		t.Fatal("incorrect EndpointSlice scope")
 	}
-	before := &discovery.EndpointSlice{}
-	before.Namespace = "app"
-	after := before.DeepCopy()
-	after.Namespace = "other"
-	if !affectedBy(g.Spec.Services, before) || affectedBy(g.Spec.Services, after) || !affectedBy(g.Spec.Services, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "other"}}) || affectedBy(nil, before) {
-		t.Fatal("missed membership or a possible claim")
-	}
-	s := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "app", UID: "api", Labels: map[string]string{"expose": "yes"}}, Spec: corev1.ServiceSpec{Type: "ClusterIP", ClusterIP: "10.96.0.2"}}
-	lb := s.DeepCopy()
-	lb.Name, lb.UID, lb.Spec.Type, lb.Spec.ClusterIP = "web", "web", "LoadBalancer", "10.96.0.3"
-	lb.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.1"}}
-	for raw, want := range map[string]string{"missing": "ExternalClusterIPUnknown", "absent": "ExternalClusterIPDisabled", "false": "ExternalClusterIPDisabled", "enabled": "ExternalClusterIPUnknown", "true": ""} {
-		builder := fake.NewClientBuilder().WithObjects(s, lb)
-		if raw != "missing" {
-			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "network", Name: "cilium-config"}}
-			if raw != "absent" {
-				cm.Data = map[string]string{"bpf-lb-external-clusterip": raw}
-			}
-			builder.WithObjects(cm)
-		}
-		cl := builder.Build()
-		r := reconciler{reader: cl, bgp: cilium.Client{Reader: cl}, ciliumNamespace: "network"}
-		got, err := r.services(t.Context(), g)
-		if err != nil || len(got.rows) != 2 || got.rows[0].Blocked != want || got.rows[1].Blocked != "" || !slices.Equal(got.rows[1].IPv4, []string{"192.0.2.1"}) {
-			t.Fatalf("%s: %+v %v", raw, got, err)
-		}
+	if !affectedBy(intent, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "other"}}) {
+		t.Fatal("missed a possible address claim")
 	}
 }

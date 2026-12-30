@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -17,7 +18,7 @@ import (
 )
 
 func readyTunnel(t *api.NektarTunnel) bool {
-	return current(t, "HostObserved") && current(t, "CiliumAttached") && t.Status.Interface != ""
+	return current(t, "HostObserved") && t.Status.Interface != ""
 }
 
 func (s selection) retained(intent *api.GatewayServices, node string, prior cilium.Grants) cilium.Grants {
@@ -26,7 +27,7 @@ func (s selection) retained(intent *api.GatewayServices, node string, prior cili
 		// The live rules have already been checked against the exact selector.
 		for k, v := range prior {
 			if slices.Contains(intent.Namespaces, k.Namespace) && slices.Contains(intent.Addresses, k.AddressType) &&
-				(k.AddressType != "ClusterIP" || s.clusterBlock == "") {
+				(k.AddressType != "ClusterIP" || s.settings.ClusterIPBlock() == "") {
 				keep[k] = v
 			}
 		}
@@ -63,6 +64,9 @@ func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, leases 
 		var keep cilium.Grants
 		// During a failed Node or Tunnel read, prune only known revocations.
 		host, ready := hosts[l.UID]
+		if host.tunnel != nil && snapshot.settings.DeviceExcluded(host.tunnel.Status.Interface) {
+			ready = false
+		}
 		drift := slices.ContainsFunc(g.Status.Attachments, func(ref api.AttachmentStatus) bool {
 			return ref.ID == l.Spec.ConnectAttachmentID && !tablesMatch(ref, g.Spec.AWS.TransitGatewayConnect.RouteTables)
 		})
@@ -88,13 +92,13 @@ func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, leases 
 	return pending
 }
 
-func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, rows []services.Resolved, configs *cilium.Selectors) error {
+func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, snapshot selection, configs *cilium.Selectors) error {
 	if !readyTunnel(t) {
 		return r.bgp.Unpublish(ctx, l)
 	}
 	grants := make(cilium.Grants)
 	var expected int32
-	for _, s := range rows {
+	for _, s := range snapshot.rows {
 		if s.Eligible(n.Name) {
 			grants[s.Key] = s.Fingerprint()
 			// Resolution removes duplicates and withholds all shared addresses.
@@ -112,7 +116,13 @@ func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev
 		}
 		return err
 	}
-	return r.writeGrants(ctx, g, l, rows, status, grants, func() ([]string, error) {
+	if len(grants) > 0 && snapshot.settings.DeviceExcluded(t.Status.Interface) {
+		if err := r.bgp.Unpublish(ctx, l); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w %s on node %s", errDevice, t.Status.Interface, n.Name)
+	}
+	return r.writeGrants(ctx, g, l, snapshot.rows, status, grants, func() ([]string, error) {
 		return cilium.LiveSessions(ctx, internalIP(n), l, t.Spec)
 	})
 }

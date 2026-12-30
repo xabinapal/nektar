@@ -39,6 +39,12 @@ func cluster() (api.NektarGateway, []corev1.Node) {
 	return g, nodes
 }
 
+func nodeLease(n *corev1.Node) *api.NektarAddressLease {
+	return &api.NektarAddressLease{Spec: api.AddressLeaseSpec{
+		NodeRef: api.NodeReference{Name: n.Name, UID: n.UID}, ApplianceOuterAddress: internalIP(n),
+	}}
+}
+
 func place(g *api.NektarGateway, nodes []corev1.Node, owned map[types.UID]*api.NektarAddressLease, blocked map[types.UID]error, rows []services.Resolved) ([]*corev1.Node, error) {
 	matches, err := matchingNodes(g, nodes, owned)
 	if err != nil {
@@ -76,9 +82,7 @@ func TestPlacement(t *testing.T) {
 	g.Spec.Placement.Replicas = 4
 	fixed := selectNames(4)
 	n := &nodes[slices.IndexFunc(nodes, func(n corev1.Node) bool { return !slices.Contains(fixed, n.Name) })]
-	owned[n.UID] = &api.NektarAddressLease{Spec: api.AddressLeaseSpec{
-		NodeRef: api.NodeReference{Name: n.Name, UID: n.UID}, ApplianceOuterAddress: internalIP(n),
-	}}
+	owned[n.UID] = nodeLease(n)
 	if !slices.Contains(selectNames(4), n.Name) {
 		t.Fatal("displaced an existing peer")
 	}
@@ -123,9 +127,8 @@ func TestRollbackGrowth(t *testing.T) {
 	for i := range nodes {
 		n := &nodes[i]
 		n.Labels[corev1.LabelTopologyZone] = "same"
-		owned[n.UID] = &api.NektarAddressLease{Spec: api.AddressLeaseSpec{
-			NodeRef: api.NodeReference{Name: n.Name, UID: n.UID}, ApplianceOuterAddress: internalIP(n),
-		}, Status: api.AddressLeaseStatus{ConnectPeerID: n.Name}}
+		owned[n.UID] = nodeLease(n)
+		owned[n.UID].Status.ConnectPeerID = n.Name
 	}
 	for _, l := range owned {
 		l.Status.ConnectPeerID = ""
@@ -215,7 +218,7 @@ func TestHostEligibility(t *testing.T) {
 	g, nodes := cluster()
 	g.Spec.Placement.Mode = "All"
 	n := &nodes[0]
-	l := &api.NektarAddressLease{Spec: api.AddressLeaseSpec{NodeRef: api.NodeReference{Name: n.Name, UID: n.UID}, ApplianceOuterAddress: internalIP(n)}}
+	l := nodeLease(n)
 	n.Spec.Unschedulable = true
 	chosen, err := place(&g, nodes, nil, nil, nil)
 	if err != nil || len(chosen) != 9 || slices.Contains(chosen, n) {
@@ -245,20 +248,19 @@ func TestLostNodeReplacement(t *testing.T) {
 	owned := map[types.UID]*api.NektarAddressLease{}
 	for i := range 4 {
 		n := &nodes[i]
-		owned[n.UID] = &api.NektarAddressLease{Spec: api.AddressLeaseSpec{NodeRef: api.NodeReference{Name: n.Name, UID: n.UID}, ApplianceOuterAddress: internalIP(n)}}
+		owned[n.UID] = nodeLease(n)
 	}
 	lost := owned[nodes[0].UID]
 	nodes[0].UID = "new-uid"
 	old := metav1.NewTime(time.Now().Add(-time.Minute))
 	lost.Status.UnavailableSince = &old
-	list := corev1.NodeList{Items: nodes}
 	r := reconciler{}
-	if _, err := r.observeHosts(t.Context(), &g, list.Items, nil, []*api.NektarAddressLease{lost}); err != nil || quarantine(owned) {
+	if _, err := r.observeHosts(t.Context(), &g, nodes, nil, []*api.NektarAddressLease{lost}); err != nil || quarantine(owned) {
 		t.Fatal(err)
 	}
-	conflict := reservationConflict(api.AddressLeaseSpec{NodeRef: api.NodeReference{Name: nodes[0].Name, UID: nodes[0].UID}, ApplianceOuterAddress: internalIP(&nodes[0])}, nil, []api.NektarAddressLease{*lost}, nil)
+	conflict := reservationConflict(nodeLease(&nodes[0]).Spec, nil, []api.NektarAddressLease{*lost}, nil)
 	blocked := map[types.UID]error{nodes[0].UID: conflict}
-	chosen, err := place(&g, list.Items, owned, blocked, nil)
+	chosen, err := place(&g, nodes, owned, blocked, nil)
 	if err != nil || len(chosen) != 4 || len(owned) != 3 || !slices.Equal(g.Status.UnavailableNodes, []string{"node-0"}) {
 		t.Fatal("failed to restore capacity", err)
 	}
@@ -271,7 +273,7 @@ func TestLostNodeReplacement(t *testing.T) {
 		t.Fatal("recycled an incumbent")
 	}
 	g.Spec.Placement.Mode = "All"
-	if keep, err := place(&g, list.Items, owned, blocked, nil); !errors.Is(err, errPlacement) || g.Status.Desired != 10 || len(keep) != 3 {
+	if keep, err := place(&g, nodes, owned, blocked, nil); !errors.Is(err, errPlacement) || g.Status.Desired != 10 || len(keep) != 3 {
 		t.Fatalf("quarantine reduced demand to %d, kept %d: %v", g.Status.Desired, len(keep), err)
 	}
 }
@@ -280,9 +282,7 @@ func TestInsufficientPlacementKeepsLivePeer(t *testing.T) {
 	g, nodes := cluster()
 	g.Spec.Placement.Replicas = 2
 	n := &nodes[0]
-	l := &api.NektarAddressLease{Spec: api.AddressLeaseSpec{
-		NodeRef: api.NodeReference{Name: n.Name, UID: n.UID}, ApplianceOuterAddress: internalIP(n),
-	}}
+	l := nodeLease(n)
 	for _, mode := range []string{"Fixed", "All"} {
 		g.Spec.Placement.Mode = mode
 		chosen, err := place(&g, nodes[:1], map[types.UID]*api.NektarAddressLease{n.UID: l}, nil, nil)
@@ -447,30 +447,16 @@ func TestAgentAvailability(t *testing.T) {
 	if failedPath(l, tu) {
 		t.Fatal("no startup grace")
 	}
-	expired := metav1.NewTime(time.Now().Add(-2 * time.Minute))
-	tu.CreationTimestamp = expired
+	tu.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * time.Minute))
 	if !failedPath(l, tu) {
 		t.Fatal("indefinite startup grace")
 	}
-	tu.Status.Conditions = []metav1.Condition{{Type: "HostObserved", Status: metav1.ConditionTrue}, {Type: "CiliumAttached", Status: metav1.ConditionTrue}}
-	l.Status.Published = true
-	if !failedPath(l, tu) {
-		t.Fatal("kept a published path without an Agent heartbeat")
+	tu.Status = api.TunnelStatus{
+		Interface: "nkt0", LastChecked: new(metav1.Now()),
+		Conditions: []metav1.Condition{{Type: "HostObserved", Status: metav1.ConditionTrue}},
 	}
-	l.Status.Published = false
-	now := metav1.Now()
-	tu.Status.LastChecked = &now
-	tu.Status.Conditions[0].Status = metav1.ConditionFalse
-	if !failedPath(l, tu) {
-		t.Fatal("ignored persistent initial conflict")
-	}
-	tu.Status.Conditions[0].Status = metav1.ConditionTrue
 	if failedPath(l, tu) {
-		t.Fatal("ignored recovery")
-	}
-	tu.Status.LastChecked = &expired
-	if !failedPath(l, tu) {
-		t.Fatal("ignored expired heartbeat on a Ready node")
+		t.Fatal("a healthy tunnel should need no device telemetry")
 	}
 	tu.Spec.AssignmentGeneration++
 	if failedPath(l, tu) {

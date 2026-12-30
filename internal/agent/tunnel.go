@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"time"
@@ -81,18 +79,6 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 	meta.SetStatusCondition(&status.Conditions, condition)
-	if t.Spec.DesiredState == "Absent" {
-		meta.RemoveStatusCondition(&status.Conditions, "CiliumAttached")
-	} else {
-		attached := metav1.Condition{Type: "CiliumAttached", ObservedGeneration: t.Generation,
-			Status: metav1.ConditionFalse, Reason: "DeviceNotAttached", Message: "Waiting for Cilium ingress and egress links"}
-		if err == nil && attachedDevice("/run/cilium-devices", status.Interface) {
-			attached.Status, attached.Reason, attached.Message = metav1.ConditionTrue, "LinksObserved", "Observed both Cilium device link pins"
-		} else if err == nil {
-			delay = 2 * time.Second
-		}
-		meta.SetStatusCondition(&status.Conditions, attached)
-	}
 	if updateObservation(&t, status) {
 		// Update carries resourceVersion so a changed assignment invalidates this observation.
 		if err := r.Status().Update(ctx, &t); err != nil {
@@ -115,18 +101,4 @@ func updateObservation(t *api.NektarTunnel, status api.TunnelStatus) bool {
 	}
 	t.Status = status
 	return changed
-}
-
-// Observe the native TCX device pins without opening any program or map.
-// The external traffic test separately verifies Service translation.
-func attachedDevice(root, device string) bool {
-	if device == "" {
-		return false
-	}
-	for _, name := range []string{"cil_from_netdev", "cil_to_netdev"} {
-		if _, err := os.Stat(filepath.Join(root, device, "links", name)); err != nil {
-			return false
-		}
-	}
-	return true
 }

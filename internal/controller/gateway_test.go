@@ -25,6 +25,10 @@ func TestTunnelHeartbeat(t *testing.T) {
 	if tunnelChanged(e) || a.Status.LastChecked == nil || b.Status.LastChecked == nil {
 		t.Fatal("healthy heartbeat should not enqueue a Gateway or modify cached status")
 	}
+	b.Status.CiliumIngress, b.Status.CiliumEgress = "TCFilter", "TCXPin"
+	if tunnelChanged(e) {
+		t.Fatal("hook diagnostics triggered cloud discovery")
+	}
 	old = metav1.NewTime(time.Now().Add(-2 * time.Minute))
 	if !tunnelChanged(e) {
 		t.Fatal("missed recovery from a stale observation")

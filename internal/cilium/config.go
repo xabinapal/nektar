@@ -345,24 +345,6 @@ func (r Client) Remove(ctx context.Context, l *api.NektarAddressLease, lost bool
 	return r.deleteConfig(ctx, l, peerConfig)
 }
 
-// ClusterIPBlock reads declared intent. The administrator must roll it out
-// on every eligible node before selecting external ClusterIP addresses.
-func (r Client) ClusterIPBlock(ctx context.Context, namespace string) string {
-	var config corev1.ConfigMap
-	if err := r.Reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "cilium-config"}, &config); err != nil {
-		return "ExternalClusterIPUnknown"
-	}
-	v, found := config.Data["bpf-lb-external-clusterip"]
-	switch {
-	case !found || v == "false":
-		return "ExternalClusterIPDisabled"
-	case v == "true":
-		return ""
-	default:
-		return "ExternalClusterIPUnknown"
-	}
-}
-
 // HasSession checks the existing member before retaining any grant during
 // incomplete discovery or a cloud outage. It does not repair configuration.
 func (r Client) HasSession(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, selectors *Selectors) (bool, error) {

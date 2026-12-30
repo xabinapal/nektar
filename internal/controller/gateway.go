@@ -11,8 +11,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/dvzrio/nektar/internal/services"
-
 	corev1 "k8s.io/api/core/v1"
 	discovery "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -32,12 +30,14 @@ import (
 	"github.com/dvzrio/nektar/internal/allocator"
 	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
 	"github.com/dvzrio/nektar/internal/cilium"
+	"github.com/dvzrio/nektar/internal/services"
 )
 
 const finalizer = "nektar.dvzr.io/assignments"
 
 var (
 	errRoutes      = errors.New("invalid return networks")
+	errDevice      = errors.New("the Cilium device filter excludes GRE interface")
 	errPending     = errors.New("waiting for current Connect resources")
 	errUncertain   = errors.New("waiting for confirmation of a previous create")
 	errThrottled   = errors.New("EC2 throttled the request. Retrying with backoff")
@@ -127,12 +127,14 @@ func affectedBy(intent *api.GatewayServices, obj client.Object) bool {
 	}
 }
 
-// Do not turn each healthy Agent heartbeat into a full EC2 inventory.
+// Healthy heartbeats and hook diagnostics need no EC2 inventory.
 // The periodic reconcile detects expiry even when the Agent is silent.
 func tunnelChanged(e event.UpdateEvent) bool {
 	a, b := e.ObjectOld.(*api.NektarTunnel), e.ObjectNew.(*api.NektarTunnel)
 	before, after := a.Status, b.Status
 	before.LastChecked, after.LastChecked = nil, nil
+	before.CiliumIngress, after.CiliumIngress = "", ""
+	before.CiliumEgress, after.CiliumEgress = "", ""
 	return a.Generation != b.Generation || !reflect.DeepEqual(a.Finalizers, b.Finalizers) ||
 		!reflect.DeepEqual(a.DeletionTimestamp, b.DeletionTimestamp) ||
 		stale(a) != stale(b) || !reflect.DeepEqual(before, after)
@@ -197,6 +199,8 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		condition.Reason, condition.Message = "InvalidRouteTables", err.Error()
 	case errors.Is(err, errRoutes):
 		condition.Reason, condition.Message = "InvalidReturnNetworks", err.Error()
+	case errors.Is(err, errDevice):
+		condition.Reason, condition.Message = "CiliumDeviceExcluded", err.Error()
 	case errors.Is(err, services.ErrSelector):
 		condition.Reason, condition.Message = "InvalidServiceSelector", services.ErrSelector.Error()
 	case errors.Is(err, errUnavailable):

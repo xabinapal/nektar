@@ -13,7 +13,6 @@ from network import NODES, vpc_records
 
 CILIUM = "1.20.6"
 CANDIDATE = PREFIX + "gateway-candidate"
-PRIMARY_DEVICE = r"""ip -4 route show default | sed -n '1s/.* dev \([^ ]*\).*/\1/p'"""
 
 
 def kubectl(lab, *args, **kwargs):
@@ -54,10 +53,7 @@ def bootstrap(lab, net):
     watch = ("auth", "can-i", "watch", "deployments.apps", "-n", "kube-system")
     print("Checking access to watch deployments in kube-system", flush=True)
     kubectl(lab, *watch, "--request-timeout=10s", timeout=20, capture=False)
-    devices = compute.command(lab, list(workers.values()), PRIMARY_DEVICE)
-    if not all(d and d.isalnum() for d in devices):
-        raise RuntimeError("Cannot identify primary devices")
-    values = cilium(lab, host, port, devices)
+    values = cilium(lab, host, port)
     chart = "oci://quay.io/cilium/charts/cilium"
     install_chart(lab, "cilium", chart, "kube-system", values, version=CILIUM, timeout="9m")
     if lab.platform == "eks":
@@ -292,7 +288,7 @@ def destroy(lab, errors, *, client_only=False):
     return False
 
 
-def cilium(lab, host, port, devices):
+def cilium(lab, host, port):
     return {
         "cluster": {"name": lab.id},
         "eni": {"enabled": True, "gcTags": lab.tags | {ROLE: "cilium"}},
@@ -305,5 +301,4 @@ def cilium(lab, host, port, devices):
         "prometheus": {"enabled": True},
         "k8sServiceHost": host,
         "k8sServicePort": port,
-        "devices": sorted(set(devices)) + ["nkt+"],
     }

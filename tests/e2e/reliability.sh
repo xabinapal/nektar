@@ -219,7 +219,7 @@ loss() {
     done
     docker exec "$first" sh -ec 'crictl inspect "$(crictl ps --name "^agent$" -q | head -1)"' |
         jq -e '.info.runtimeSpec | .process.capabilities.effective==["CAP_NET_ADMIN"] and .root.readonly
-            and any(.mounts[]; .destination=="/run/cilium-devices" and (.options|index("ro")))' >/dev/null
+            and all(.mounts[] | select(.destination=="/run/cilium-devices"); .options|index("ro"))' >/dev/null
     kubectl -n kube-system delete pod -l k8s-app=cilium --field-selector "spec.nodeName=$first"
     kubectl -n kube-system rollout status daemonset/cilium --timeout=2m
     wait_for healthy 4

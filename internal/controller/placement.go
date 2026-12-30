@@ -64,7 +64,7 @@ func failedPath(l *api.NektarAddressLease, t *api.NektarTunnel) bool {
 	if !l.Status.Published && (t.CreationTimestamp.IsZero() || time.Since(t.CreationTimestamp.Time) < replacementGrace) {
 		return false
 	}
-	return !current(t, "HostObserved") || !current(t, "CiliumAttached")
+	return !readyTunnel(t)
 }
 
 func (r *reconciler) observeHosts(ctx context.Context, g *api.NektarGateway, nodes []corev1.Node, nodeErr error, owned []*api.NektarAddressLease) (map[types.UID]path, error) {

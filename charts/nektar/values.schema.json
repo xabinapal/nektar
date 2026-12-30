@@ -30,6 +30,7 @@
       "type": "object",
       "required": ["image", "nodeSelector"],
       "properties": {
+        "observeTCX": { "type": "boolean" },
         "image": { "$ref": "#/definitions/image" },
         "nodeSelector": { "type": "object", "minProperties": 1, "additionalProperties": { "type": "string" } },
         "tolerations": { "type": "array", "items": { "type": "object" } }

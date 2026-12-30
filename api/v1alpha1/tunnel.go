@@ -98,6 +98,10 @@ type TunnelStatus struct {
 	Routes               []string     `json:"routes,omitempty"`
 	// RPFilter reports the effective IPv4 reverse-path filter on the GRE device.
 	RPFilter string `json:"rpFilter,omitempty"`
+	// CiliumIngress reports a TCFilter or TCXPin when visible on ingress.
+	CiliumIngress string `json:"ciliumIngress,omitempty"`
+	// CiliumEgress reports a TCFilter or TCXPin when visible on egress.
+	CiliumEgress string `json:"ciliumEgress,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`

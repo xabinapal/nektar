@@ -1,4 +1,4 @@
 Nektar chart {{ .Chart.Version }} targets application {{ .Chart.AppVersion }}.
 Inspect assignments with kubectl get nektartunnels and kubectl get nektargateways.
-Before publishing ClusterIP addresses, roll out Cilium with bpf.lbExternalClusterIP=true on all gateway nodes.
+If Cilium replaces kube-proxy, enable bpf.lbExternalClusterIP before publishing ClusterIP addresses.
 Delete Gateways and wait for finalization before uninstalling. Helm retains CRDs.

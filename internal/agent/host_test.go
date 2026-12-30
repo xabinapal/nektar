@@ -1,8 +1,6 @@
 package agent
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -61,29 +59,5 @@ func TestLinkIdentity(t *testing.T) {
 		if n, a := identity(next); n == name || a == alias {
 			t.Fatal("reused host identity")
 		}
-	}
-}
-func TestDevicePins(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, "nkt0", "links")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"cil_from_netdev", "cil_to_netdev"} {
-		if attachedDevice(root, "nkt0") {
-			t.Fatal("accepted incomplete attachment")
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if !attachedDevice(root, "nkt0") || attachedDevice(root, "nkt1") {
-		t.Fatal("attachment must match the assignment device")
-	}
-	if err := os.Remove(filepath.Join(dir, "cil_from_netdev")); err != nil {
-		t.Fatal(err)
-	}
-	if attachedDevice(root, "nkt0") {
-		t.Fatal("accepted egress pin without ingress")
 	}
 }

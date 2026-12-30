@@ -9,6 +9,8 @@ controller:
   env: []
 
 agent:
+  # Read TCX pin names only on hosts with /sys/fs/bpf/cilium/devices.
+  observeTCX: false
   image:
     repository: ghcr.io/dvzrio/nektar-agent
     tag: ""

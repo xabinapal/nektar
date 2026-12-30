@@ -15,8 +15,9 @@ func TestRollingReplacement(t *testing.T) {
 	want := []*corev1.Node{&nodes[2], &nodes[3]}
 	owned := map[types.UID]*api.NektarAddressLease{}
 	add := func(i int) {
-		n := nodes[i]
-		owned[n.UID] = &api.NektarAddressLease{Spec: api.AddressLeaseSpec{NodeRef: api.NodeReference{Name: n.Name, UID: n.UID}}, Status: api.AddressLeaseStatus{ConnectPeerID: n.Name}}
+		n := &nodes[i]
+		owned[n.UID] = nodeLease(n)
+		owned[n.UID].Status.ConnectPeerID = n.Name
 	}
 	check := func(retire *api.NektarAddressLease, need int, rows ...services.Resolved) {
 		t.Helper()
@@ -63,10 +64,11 @@ func TestOneSpareHandoff(t *testing.T) {
 			want := []*corev1.Node{&nodes[first], &nodes[5-first]}
 			owned := map[types.UID]*api.NektarAddressLease{}
 			for i, cidr := range []string{"169.254.0.8/29", "169.254.0.16/29"} {
-				n := nodes[i]
-				owned[n.UID] = &api.NektarAddressLease{Spec: api.AddressLeaseSpec{
-					Scope: inv.Scope, InsideCIDR: cidr, NodeRef: api.NodeReference{Name: n.Name, UID: n.UID},
-				}, Status: api.AddressLeaseStatus{ConnectPeerID: n.Name}}
+				n := &nodes[i]
+				l := nodeLease(n)
+				l.Spec.Scope, l.Spec.InsideCIDR = inv.Scope, cidr
+				l.Status.ConnectPeerID = n.Name
+				owned[n.UID] = l
 			}
 			for range 4 {
 				retire, successors, need := nextStep(want, owned, rows)

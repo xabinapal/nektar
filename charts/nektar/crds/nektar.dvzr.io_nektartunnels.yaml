@@ -184,6 +184,14 @@ spec:
               assignmentGeneration:
                 format: int64
                 type: integer
+              ciliumEgress:
+                description: CiliumEgress reports a TCFilter or TCXPin when visible
+                  on egress.
+                type: string
+              ciliumIngress:
+                description: CiliumIngress reports a TCFilter or TCXPin when visible
+                  on ingress.
+                type: string
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current

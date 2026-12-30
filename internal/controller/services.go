@@ -9,16 +9,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
+	"github.com/dvzrio/nektar/internal/cilium"
 	"github.com/dvzrio/nektar/internal/services"
 )
 
 // A failed list is not an empty selection. Keep the known revocations
 // separate from the groups whose endpoint state could not be read.
 type selection struct {
-	rows         []services.Resolved
-	listFailed   bool
-	unread       map[string]bool
-	clusterBlock string
+	rows       []services.Resolved
+	listFailed bool
+	unread     map[string]bool
+	settings   cilium.Settings
 }
 
 func (r *reconciler) services(ctx context.Context, g *api.NektarGateway) (selection, error) {
@@ -27,15 +28,15 @@ func (r *reconciler) services(ctx context.Context, g *api.NektarGateway) (select
 	if intent == nil || g.DeletionTimestamp != nil {
 		return result, nil
 	}
-	if slices.Contains(intent.Addresses, "ClusterIP") {
-		result.clusterBlock = r.bgp.ClusterIPBlock(ctx, r.ciliumNamespace)
-	}
+	// A failed policy read blocks new grants, but we can still revoke old ones.
+	var pending error
+	result.settings, pending = r.bgp.Settings(ctx, r.ciliumNamespace)
 	var all corev1.ServiceList
 	err := r.reader.List(ctx, &all)
 	if err != nil {
 		all.Items = nil
 	}
-	rows, invalid := services.Resolve(all.Items, intent, result.clusterBlock)
+	rows, invalid := services.Resolve(all.Items, intent, result.settings.ClusterIPBlock())
 	if invalid != nil {
 		return result, invalid
 	}
@@ -56,13 +57,13 @@ func (r *reconciler) services(ctx context.Context, g *api.NektarGateway) (select
 				result.unread = make(map[string]bool)
 			}
 			result.unread[ns] = true
-			err = readErr
+			pending = readErr
 		} else {
 			services.Endpoints(rows[:n], endpoints.Items)
 		}
 		rows = rows[n:]
 	}
-	return result, err
+	return result, pending
 }
 
 func coverage(g *api.NektarGateway, rows []services.Resolved, candidates, chosen []*corev1.Node) {

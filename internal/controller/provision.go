@@ -202,7 +202,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			return l == nil || l.Status.TransitGatewayOuterAddress == ""
 		})
 	}
-	pending, err := r.refreshPeers(ctx, g, inv, nodes, owned, routed, rows, &configs)
+	pending, err := r.refreshPeers(ctx, g, inv, nodes, owned, routed, snapshot, &configs)
 	if err != nil || hold != nil {
 		return errors.Join(hold, err)
 	}
@@ -216,7 +216,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	var rejected string
 	if pending != nil {
 		l := owned[pending.UID]
-		err = r.peer(ctx, g, inv, l, pending, rows, &configs)
+		err = r.peer(ctx, g, inv, l, pending, snapshot, &configs)
 		if tgwconnect.Rejection(err) != "CapacityBlocked" || l.Status.Creating || l.Status.ConnectPeerID != "" {
 			return err
 		}
@@ -273,7 +273,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 // blocks topology changes, but only affects its own grants.
 func (r *reconciler) refreshPeers(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory,
 	nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, routed map[string]bool,
-	rows []services.Resolved, configs *cilium.Selectors,
+	snapshot selection, configs *cilium.Selectors,
 ) (*corev1.Node, error) {
 	var pending *corev1.Node
 	var firstErr error
@@ -294,7 +294,7 @@ func (r *reconciler) refreshPeers(ctx context.Context, g *api.NektarGateway, inv
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := r.peer(ctx, g, inv, l, n, rows, configs); err != nil && firstErr == nil {
+		if err := r.peer(ctx, g, inv, l, n, snapshot, configs); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -509,7 +509,7 @@ func (r *reconciler) recordPeer(ctx context.Context, l *api.NektarAddressLease, 
 	return errPending
 }
 
-func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory, l *api.NektarAddressLease, n *corev1.Node, rows []services.Resolved, configs *cilium.Selectors) error {
+func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory, l *api.NektarAddressLease, n *corev1.Node, snapshot selection, configs *cilium.Selectors) error {
 	p, err := r.cloud.Peer(inv, g, l)
 	if err != nil {
 		return err
@@ -609,5 +609,5 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwcon
 	if current(&t, "HostObserved") {
 		g.Status.Observed++
 	}
-	return r.publish(ctx, g, n, l, &t, rows, configs)
+	return r.publish(ctx, g, n, l, &t, snapshot, configs)
 }

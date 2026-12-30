@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -160,7 +161,24 @@ func apply(s api.TunnelSpec) (api.TunnelStatus, error) {
 			return status, errConflict
 		}
 	}
+	status.CiliumIngress = ciliumHook(gre, netlink.HANDLE_MIN_INGRESS, "cil_from_netdev")
+	status.CiliumEgress = ciliumHook(gre, netlink.HANDLE_MIN_EGRESS, "cil_to_netdev")
 	return status, nil
+}
+
+// Inspect the current interface first. A TCX pin can outlive its link.
+// Neither observation proves that a Service forwards traffic.
+func ciliumHook(gre *netlink.Gretun, parent uint32, program string) string {
+	filters, _ := netlink.FilterList(gre, parent)
+	for _, filter := range filters {
+		if bpf, ok := filter.(*netlink.BpfFilter); ok && bpf.Name == program+"-"+gre.Name {
+			return "TCFilter"
+		}
+	}
+	if _, err := os.Stat(filepath.Join("/run/cilium-devices", gre.Name, "links", program)); err == nil {
+		return "TCXPin"
+	}
+	return ""
 }
 
 // Linux uses the larger of the global and per-interface values.

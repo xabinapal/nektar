@@ -27,7 +27,7 @@ func TestServicePlacement(t *testing.T) {
 	owned := map[types.UID]*api.NektarAddressLease{}
 	for i := range 4 {
 		n := &nodes[i]
-		owned[n.UID] = &api.NektarAddressLease{Spec: api.AddressLeaseSpec{NodeRef: api.NodeReference{Name: n.Name, UID: n.UID}, ApplianceOuterAddress: internalIP(n)}}
+		owned[n.UID] = nodeLease(n)
 	}
 	plan := func(rows ...services.Resolved) {
 		t.Helper()
