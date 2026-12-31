@@ -1,45 +1,27 @@
 ---
-title: What is Nektar?
-description: Nektar is an open-source Kubernetes operator. It lets clients on private networks reach Kubernetes Services through AWS Transit Gateway Connect.
+title: Nektar overview
+description: Nektar uses Cilium and AWS Transit Gateway Connect to give private networks a route to selected Kubernetes Service IPs.
 ---
 
 import CtaLink from "../../../components/site/CtaLink.astro";
 
-Clients connect to the private IPv4 address that Cilium assigns to a `LoadBalancer` Service. Run `kubectl get services` to find it under `EXTERNAL-IP`. Use `CLUSTER-IP` for traffic inside the cluster.
+One installation can publish IPv4 addresses from several namespaces through one or more transit gateways. Services can share the same gateway nodes and Connect attachments.
 
-Nektar sets up a tunnel on each gateway node. When you [add the gateway’s label](./services/#publish-the-address) to the Service, Cilium advertises its private IP through the tunnels. Transit Gateway can send new connections to different nodes. Clients keep using the same address when Pods move.
+<CtaLink class="text-link" to="/docs/quick-start/" label="Quick start" />
 
-## Get started
+## Plan the connection
 
-- **On your laptop**, follow the [Quick start](./quick-start/). Send traffic over two paths and see what happens when one fails. You need no AWS account.
-- **On AWS**, check the [requirements](./requirements/). The installation guides use a cluster in one VPC and a client in another.
-- **On a cluster with Nektar**, [publish a Service](./services/) or [diagnose a connection failure](./troubleshooting/).
-- **To contribute**, [build Nektar from source](./development/) and [write a Controller test](./first-test/).
+Use a cluster-scoped [NektarGateway](./gateway/) to select the nodes that connect to a transit gateway and the Service addresses they publish. Nektar manages the Connect attachments, peers, GRE tunnels and BGP configuration. Cilium advertises the routes. The cluster’s Service datapath forwards traffic to the backends.
 
-For help choosing between Nektar and a load balancer, see [Why Nektar?](../why/).
+Check [cluster compatibility](./requirements/), [configure AWS](./aws/) and [configure Cilium](./cilium/) before you [install Nektar](./install/).
 
-## What you manage
+## Choose an address
 
-In the AWS example, a client connects to the `echo` Service at `10.250.0.10:8080`.
+- [Publish a cluster IP](./services/) to use the address the Service already has.
+- [Publish a load balancer ingress IP](./services/#use-a-separate-ingress-ip) when a client network overlaps the cluster’s Service range. Choose a unique, routable IPv4 address.
 
-| Who | Responsibility |
-| --- | --- |
-| Network team | Connect the VPCs to the transit gateway. Choose the [route tables](./aws/) for requests and replies. |
-| Cluster operator | Set up [Cilium](./cilium/) and [install Nektar](./install/). Choose the nodes that can accept traffic. |
-| Service owner | Give the Service an address and a ready endpoint. Add the label that the [gateway](./gateway/) selects. |
+## Operate the gateway
 
-Several Services in one namespace can use the same gateway. They share its route tables. To reach different groups of clients, [plan separate gateways](./routing/).
+[Verify connectivity](./verify/) from each intended network. Compare the selected nodes with the actual paths for each Service. A local traffic policy can limit the path count even when every tunnel is working.
 
-<CtaLink class="text-link" to="/docs/architecture/" label="Follow a request and its reply" />
-
-## Operate a gateway
-
-[Verify connectivity](./verify/) from the client network. Use [conditions and metrics](./monitor/) to find a missing path. Before you change nodes or remove a gateway, review the [maintenance procedure](./maintenance/).
-
-Use the [API reference](./gateway-api/) to check fields and defaults. The [glossary](./glossary/) explains the terms you see in Kubernetes and AWS.
-
-## Development
-
-Use the [code map](./development/#find-the-code) to find where a change belongs. The [local tests](./testing/) cover routing, node placement and failover. The [AWS acceptance tests](./aws-acceptance/) exercise Transit Gateway on EKS and kubeadm clusters.
-
-The docs follow the latest release. See [Releases](./releases/) to check which application version a chart installs.
+See [Architecture](./architecture/) for the packet path, [Observability](./monitor/) for status and metrics, and [Troubleshooting](./troubleshooting/) for missing routes or replies.

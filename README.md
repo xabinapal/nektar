@@ -4,36 +4,25 @@ Nektar is a Kubernetes operator for AWS Transit Gateway Connect. It lets clients
 on private networks reach Kubernetes Services by IP without a dedicated load
 balancer for each Service.
 
-Route a block of Service IPs to Transit Gateway from each client VPC. Nektar
-manages the Connect attachments, peers and GRE tunnels. Each cluster-wide
-gateway selects namespaces, Service labels and address types. Cilium advertises
-the selected cluster IPs or load balancer ingress IPs. Transit Gateway
-can then distribute new connections across the gateway nodes using equal-cost
-multipath routing (ECMP).
+Route client traffic to Transit Gateway. Select namespaces, Service labels
+and address types in a cluster-wide gateway. Nektar manages the Connect
+attachments, peers and GRE tunnels. Cilium advertises a route to each
+selected cluster IP or load balancer ingress IP.
+
+Transit Gateway can distribute flows across several gateway nodes. Separate
+transit gateways can share those nodes and learn different sets of routes.
 
 ## Get started
 
-- Follow the [Quick start](https://nektar.dvzr.io/docs/quick-start/) to send
-  TCP and UDP traffic through a local kind cluster without an AWS account.
-- Check the [AWS requirements](https://nektar.dvzr.io/docs/requirements/)
-  before you install Nektar.
-- Use the [documentation](https://nektar.dvzr.io/docs/) to configure a gateway,
-  publish Services and verify connectivity.
+- Follow the [Quick start](https://nektar.dvzr.io/docs/quick-start/) to install
+  Nektar on EKS and establish BGP sessions.
+- Check the [requirements](https://nektar.dvzr.io/docs/requirements/) for
+  Cilium, EC2 and Transit Gateway.
+- [Publish an existing Service](https://nektar.dvzr.io/docs/services/) and
+  [verify connectivity](https://nektar.dvzr.io/docs/verify/) from your network.
 
-## Development
-
-Install Make and the Go version in [go.mod](go.mod). On Linux, install a C
-compiler and enable cgo for the race detector. Run these commands from the
-repository root.
-
-```sh
-make bootstrap
-make verify
-```
-
-See [Build from source](https://nektar.dvzr.io/docs/development/) for the
-Controller, Agent and simulator checks. Run `make -C website dev` to preview
-the [website](website/).
+For contributors, see [Build from source](https://nektar.dvzr.io/docs/development/)
+and [Local tests](https://nektar.dvzr.io/docs/testing/).
 
 ## License
 

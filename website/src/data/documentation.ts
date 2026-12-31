@@ -7,49 +7,46 @@ export const sections = [
     items: ["docs", "docs/quick-start", "docs/architecture"],
   },
   {
-    label: "Install",
+    label: "Installation",
+    items: ["docs/requirements", "docs/aws", "docs/cilium", "docs/install"],
+  },
+  {
+    label: "Guides",
     items: [
-      "docs/requirements",
-      "docs/aws",
-      "docs/cilium",
-      "docs/permissions",
-      "docs/install",
+      "docs/gateway",
+      "docs/services",
+      "docs/verify",
+      "docs/placement",
+      "docs/routing",
+      "docs/access",
     ],
   },
   {
-    label: "Configure",
-    items: ["docs/gateway", "docs/services", "docs/placement", "docs/routing"],
-  },
-  {
-    label: "Operate",
+    label: "Operations",
     items: [
-      "docs/verify",
       "docs/monitor",
-      "docs/access",
-      "docs/troubleshooting",
-      "docs/recovery",
       "docs/maintenance",
+      "docs/upgrade",
+      "docs/uninstall",
     ],
   },
   {
     label: "Reference",
     items: [
+      "docs/helm",
       "docs/gateway-api",
       "docs/tunnel",
       "docs/leases",
-      "docs/helm",
       "docs/glossary",
     ],
   },
   {
+    label: "Troubleshooting",
+    items: ["docs/troubleshooting", "docs/recovery"],
+  },
+  {
     label: "Development",
-    items: [
-      "docs/development",
-      "docs/first-test",
-      "docs/testing",
-      "docs/aws-acceptance",
-      "docs/releases",
-    ],
+    items: ["docs/development", "docs/testing", "docs/aws-acceptance"],
   },
 ];
 

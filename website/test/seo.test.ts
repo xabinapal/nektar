@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { breadcrumbLd, faqLd, serializeJsonLd } from "../src/lib/seo.ts";
+import { breadcrumbLd, serializeJsonLd } from "../src/lib/seo.ts";
 
 test("structured data preserves breadcrumb order and links", () => {
   const data = breadcrumbLd(
@@ -24,15 +24,9 @@ test("structured data preserves breadcrumb order and links", () => {
   );
 });
 
-test("FAQ data is serialized without allowing script termination", () => {
-  const text = serializeJsonLd(
-    faqLd([
-      { question: "Question?", answer: "</script><script>unexpected</script>" },
-    ]),
-  );
+test("JSON-LD preserves text without closing the script element", () => {
+  const data = { name: "</script><script>unexpected</script>" };
+  const text = serializeJsonLd(data);
   assert.ok(!text.includes("<"));
-  assert.equal(
-    JSON.parse(text).mainEntity[0].acceptedAnswer.text,
-    "</script><script>unexpected</script>",
-  );
+  assert.deepEqual(JSON.parse(text), data);
 });

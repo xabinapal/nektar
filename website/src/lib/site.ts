@@ -6,23 +6,16 @@ export const site = {
   name: "Nektar",
   shortName: "Nektar",
   description:
-    "Nektar connects your Kubernetes cluster to AWS Transit Gateway. Reach each published Service by its private IP without a dedicated load balancer.",
+    "Nektar routes traffic from your private AWS networks to Kubernetes Services at their cluster IPs, without a load balancer per Service.",
   language: "en",
   locale: "en_US",
   themeColor: "#41b0aa",
   backgroundColor: "#fffbea",
-  menuLabel: "Menu",
-  skipLinkLabel: "Skip to content",
   navigation: [
     { label: "Overview", path: "/" },
     { label: "Why Nektar", path: "/why/" },
     { label: "Documentation", path: documentationPath },
   ],
-  navigationGroups: [] as {
-    id: string;
-    label: string;
-    items: { label: string; path: string }[];
-  }[],
 } as const;
 
 export function fullPageTitle(title?: string) {

@@ -7,7 +7,7 @@ import { URL } from "node:url";
 import { parse } from "parse5";
 import { DOMParser, onWarningStopParsing } from "@xmldom/xmldom";
 import { loadEnv } from "vite";
-import { parseAllDocuments } from "yaml";
+import { parse as parseYaml } from "yaml";
 import { documentationPath } from "../src/data/documentation.ts";
 import { site } from "../src/lib/site.ts";
 import { isNoindexPath } from "../src/lib/indexing.ts";
@@ -228,45 +228,40 @@ test("documentation controls match the configured site", () => {
   }
 });
 
-test("the gateway label, IP pool and Pod selector match the example Service", () => {
-  const snippets = (slug: string) => {
+test("the Quick start gateway accepts the documented publication rules", () => {
+  const snippets = (slug: string, language: string) => {
     const page = pages.get(`${base}/docs/${slug}/`);
     assert.ok(page);
     return page.nodes
-      .filter((node) => node.tagName === "pre")
-      .map((pre) =>
-        walk(pre)
+      .filter((node) => attr(node, "class") === `language-${language}`)
+      .map((code) =>
+        walk(code)
           .map((part) => part.value)
           .join(""),
       );
   };
-  const examples = snippets("services");
-  const manifests = [...snippets("gateway"), ...examples]
-    .filter((code) => code.startsWith("apiVersion:"))
-    .flatMap((code) => parseAllDocuments(code).map((doc) => doc.toJS()));
-  const gateway = manifests.find((m) => m.kind === "NektarGateway");
-  const pool = manifests.find((m) => m.kind === "CiliumLoadBalancerIPPool");
-  const pod = manifests.find((m) => m.kind === "Pod");
-  const service = manifests.find((m) => m.kind === "Service");
-  const { namespace, name } = service.metadata;
-  assert.equal(gateway.metadata.namespace, namespace);
-  assert.equal(pod.metadata.namespace, namespace);
-  assert.partialDeepStrictEqual(pod.metadata.labels, service.spec.selector);
-  const publication = Object.entries(gateway.spec.services.selector.matchLabels)
-    .map(([key, value]) => `${key}=${value}`)
-    .join(" ");
-  const command = `kubectl -n ${namespace} label service ${name} ${publication}`;
-  assert.ok(
-    examples.flatMap((code) => code.split("\n")).includes(command),
-    command,
+  const [cilium, initial] = snippets("quick-start", "yaml").map((code) =>
+    parseYaml(code),
   );
-  const labels = pool.spec.serviceSelector.matchLabels;
-  assert.equal(labels["io.kubernetes.service.namespace"], namespace);
-  assert.equal(labels["io.kubernetes.service.name"], name);
-  assert.equal(
-    pool.spec.blocks[0].cidr,
-    `${service.metadata.annotations["lbipam.cilium.io/ips"]}/32`,
-  );
+  assert.equal(cilium.bgpControlPlane.enabled, true);
+  assert.equal(initial.kind, "NektarGateway");
+  assert.equal(initial.metadata.namespace, undefined);
+  assert.equal(initial.spec.services, undefined);
+  assert.ok(initial.spec.aws.transitGatewayConnect.transportAttachmentID);
+
+  const [manifest] = snippets("gateway", "yaml");
+  assert.ok(manifest);
+  const gateway = parseYaml(manifest);
+  const { services, ...connection } = gateway.spec;
+  assert.deepEqual({ ...gateway, spec: connection }, initial);
+  assert.deepEqual(parseYaml(snippets("services", "yaml")[0]), { services });
+  assert.ok(services.namespaces.length > 0);
+  assert.ok(services.addresses.includes("ClusterIP"));
+  assert.ok(Object.keys(services.selector.matchLabels).length > 0);
+  const commands = snippets("services", "shell").join("\n");
+  for (const [label, value] of Object.entries(services.selector.matchLabels)) {
+    assert.ok(commands.includes(`label service "$SERVICE" ${label}=${value}`));
+  }
 });
 
 test("internal links, assets, and fragments resolve within the build", () => {

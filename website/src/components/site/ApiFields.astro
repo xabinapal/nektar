@@ -1,6 +1,7 @@
 ---
 import { readFile } from "node:fs/promises";
 import { parse } from "yaml";
+import Snippet from "./Snippet.astro";
 
 interface Props {
   resource: "nektargateways" | "nektartunnels" | "nektaraddressleases";
@@ -8,11 +9,21 @@ interface Props {
 
 interface Field {
   type: string;
+  format?: string;
+  minLength?: number;
+  maxLength?: number;
   properties?: Record<string, Field>;
   items?: Field;
   required?: string[];
   enum?: string[];
   default?: string;
+  additionalProperties?: Field;
+  minimum?: number;
+  maximum?: number;
+  minItems?: number;
+  maxItems?: number;
+  "x-kubernetes-list-type"?: string;
+  "x-kubernetes-list-map-keys"?: string[];
 }
 
 const file = `../charts/nektar/crds/nektar.dvzr.io_${Astro.props.resource}.yaml`;
@@ -27,18 +38,39 @@ function collect(parent: Field, prefix = "") {
   for (const [name, field] of Object.entries(parent.properties ?? {})) {
     if (!prefix && name !== "spec" && name !== "status") continue;
     const path = prefix + name;
-    const details = [
-      field.items ? `array of ${field.items.type}s` : field.type,
-    ];
+    const value = field.items ?? field;
+    const type = field.additionalProperties
+      ? `map of ${field.additionalProperties.type}s`
+      : value.type;
+    const details = [field.items ? `array of ${type}s` : type];
+    if (value.format) details.push(value.format);
     if (parent.required?.includes(name)) details.push("required");
     if (field.default !== undefined) details.push(`default ${field.default}`);
-    if (field.enum) details.push(field.enum.join(" or "));
+    if (value.enum) details.push(value.enum.join(" or "));
+    if (field.minimum !== undefined) details.push(`minimum ${field.minimum}`);
+    if (field.maximum !== undefined) details.push(`maximum ${field.maximum}`);
+    if (value.minLength) details.push(`min length ${value.minLength}`);
+    if (value.maxLength) details.push(`max length ${value.maxLength}`);
+    if (field.minItems) details.push(`min items ${field.minItems}`);
+    if (field.maxItems) details.push(`max items ${field.maxItems}`);
+    if (field["x-kubernetes-list-type"] === "set") details.push("unique items");
+    const keys = field["x-kubernetes-list-map-keys"];
+    if (keys) details.push(`keyed by ${keys.join(", ")}`);
     fields.push({ path, details: details.join(", ") });
     collect(field.items ?? field, path + (field.items ? "[]." : "."));
   }
 }
 collect(schema);
 ---
+
+<p>
+  These fields come from the chart. Required fields in an optional object apply
+  when you include that object. For the full schema and validation rules, use{" "}
+  <code>helm show crds oci://ghcr.io/dvzrio/charts/nektar</code> before
+  installation or inspect the installed definition.
+</p>
+
+<Snippet code={`kubectl get crd ${spec.names.plural}.${spec.group} -o yaml`} />
 
 <dl class="fields not-content">
   {fields.map(({ path, details }) => (

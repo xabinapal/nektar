@@ -1,6 +1,5 @@
 ---
 import SiteShell from "./SiteShell.astro";
-import SkipLink from "../components/site/SkipLink.astro";
 import SiteMetadata from "../components/site/SiteMetadata.astro";
 import { fullPageTitle, site } from "../lib/site";
 import { socialImage } from "../lib/site-assets";
@@ -80,7 +79,6 @@ const imageUrl = new URL(imagePath, Astro.site).href;
   </head>
   <body>
     <SiteShell>
-      <SkipLink slot="skip-link" href="#content" />
       <main id="content"><slot /></main>
     </SiteShell>
   </body>

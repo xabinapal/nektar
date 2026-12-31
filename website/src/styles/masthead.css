@@ -106,9 +106,16 @@
 .menu {
   display: none;
 }
-footer.site-footer {
-  border-top: 0;
-  padding-block: 0;
+html.menu-locked,
+html:has(.site-search-dialog:modal) {
+  overflow-y: hidden;
+  overscroll-behavior-y: none;
+}
+html.menu-locked body {
+  position: fixed;
+  inset-inline: 0;
+}
+.site-footer {
   background: var(--footer);
   color: var(--paper);
 }
@@ -134,13 +141,8 @@ footer.site-footer {
 }
 .mast .search-field input {
   padding: 1px 2px;
-  border-radius: 0;
-  min-height: 0;
-  color: inherit;
   flex: 1;
   min-width: 0;
-  background: transparent;
-  border: none;
   outline: none;
   box-shadow: none;
 }

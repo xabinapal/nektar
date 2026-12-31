@@ -9,8 +9,8 @@ import { withBase } from "../../lib/urls";
 <section class="journey wrap" id="how" aria-labelledby="journey-title">
   <h2 class="rays" id="journey-title">How it works</h2>
   <p class="lead">
-    Nektar sets up Transit Gateway Connect. Cilium advertises the IPs of the
-    Services you select.
+    Nektar sets up Transit Gateway Connect. Cilium advertises each selected
+    Service IP from the gateway nodes.
   </p>
   <fieldset class="direction" aria-label="Packet direction">
     <span
@@ -47,8 +47,8 @@ import { withBase } from "../../lib/urls";
         <img class="node" src={gateway} width="162" height="146" alt="">
         <h3>AWS Transit Gateway</h3>
         <p class="inbound">
-          A client connects to the Service IP. Transit Gateway uses equal-cost
-          multipath routing (ECMP) to select a path.
+          A client connects to the cluster IP. Its transit gateway uses
+          equal-cost multipath routing (ECMP) to select a node.
         </p>
         <p class="outbound" data-llms-ignore>
           Transit Gateway uses its route table to send the reply to the client’s
@@ -63,20 +63,20 @@ import { withBase } from "../../lib/urls";
           selected gateway node.
         </p>
         <p class="outbound" data-llms-ignore>
-          The gateway node uses the return route that Nektar configured. It
-          sends the reply through the tunnel.
+          The gateway node follows the return route for this client. The reply
+          travels through the tunnel to the client’s transit gateway.
         </p>
       </li>
       <li>
         <img class="node" src={cilium} width="162" height="146" alt="">
         <h3>Cilium</h3>
         <p class="inbound">
-          Cilium looks up the Service IP and port. It sends the request to a
-          ready Pod.
+          With kube-proxy replacement, Cilium forwards the request to a ready
+          Pod.
         </p>
         <p class="outbound" data-llms-ignore>
-          The Pod replies. Cilium sets the source address of the reply to the
-          Service IP that the client used.
+          In SNAT mode, the reply returns to the gateway node. Cilium restores
+          the Service IP as the source address.
         </p>
       </li>
     </ol>

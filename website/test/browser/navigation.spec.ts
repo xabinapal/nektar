@@ -170,8 +170,8 @@ test("the mobile guide and main navigation work independently", async ({
   await expect(browse).toBeEnabled();
   expect(await guide.boundingBox()).toEqual(before);
   await browse.press("Enter");
-  await guide.getByText("Configure", { exact: true }).press("Enter");
-  await guide.getByRole("link", { name: "Create a gateway" }).press("Enter");
+  await guide.getByText("Guides", { exact: true }).press("Enter");
+  await guide.getByRole("link", { name: "Configure a gateway" }).press("Enter");
   await expect(page).toHaveURL(`${base}/docs/gateway/`);
   await expect(browse).toHaveAttribute("aria-expanded", "false");
   await page.getByRole("button", { name: "Open menu" }).click();

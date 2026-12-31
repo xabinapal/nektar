@@ -1,0 +1,20 @@
+apiVersion: nektar.dvzr.io/v1alpha1
+kind: NektarGateway
+metadata:
+  name: private
+spec:
+  aws:
+    transitGatewayConnect:
+      transitGatewayID: tgw-0123456789abcdef0
+      transportAttachmentID: tgw-attach-0123456789abcdef0
+      routeTables:
+        association: tgw-rtb-00000000000000001
+        propagation: [tgw-rtb-00000000000000002]
+  placement:
+    mode: All
+    nodeSelector:
+      matchLabels:
+        nektar.dvzr.io/gateway-candidate: "true"
+  bgp:
+    localASN: 65010
+  returnCIDRs: [192.0.2.0/24]

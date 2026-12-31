@@ -99,30 +99,38 @@ import "../styles/home.css";
   <section class="publish" aria-labelledby="publish-title">
     <div class="wrap publish-inner">
       <div>
-        <h2 id="publish-title">One gateway for many Services</h2>
+        <h2 id="publish-title">One cluster.<br>Many networks.</h2>
         <p>
-          Reserve a block of private IPs for the Services you want to share.
-          Route that block to Transit Gateway from each client VPC.
+          Publish a Service to one private network or share it across several.
+          Clients use the same IP wherever they connect.
         </p>
         <p>
-          When you publish a new Service through Nektar, Cilium announces its IP
-          to Transit Gateway. The routes in your client VPCs stay the same.
+          Each transit gateway learns its own set of routes. They can all use
+          the same Kubernetes nodes, even when the Services belong to different
+          teams.
         </p>
         <CtaLink to="/why/" label="Why Nektar?" class="button honey" />
       </div>
-      <div class="destinations">
+      <div
+        class="destinations"
+        role="img"
+        aria-label="The first transit gateway routes to internal tools, private APIs and shared APIs. The second routes to shared APIs and client apps."
+      >
         <div>
-          <img src={gateway} width="162" height="146" alt="AWS Transit Gateway">
-          <h3>VPC route</h3>
-          <code>10.250.0.0/24</code>
+          {["Network 1", "Network 2"].map((network) => (
+            <div>
+              <img src={gateway} width="162" height="146" alt="">
+              {network}
+            </div>
+          ))}
         </div>
         <svg
-          viewBox="0 0 100 180"
+          viewBox="0 0 100 340"
           preserveAspectRatio="none"
           aria-hidden="true"
         >
           <path
-            d="M0 90C56 90 40 0 100 0M0 90H100M0 90C56 90 40 180 100 180"
+            d="M0 70C45 70 48 35 100 35M0 70C45 70 55 125 100 125M0 70C50 70 28 207 100 207M0 240C48 240 50 223 100 223M0 240C45 240 48 305 100 305"
             fill="none"
             stroke="var(--deep)"
             stroke-width="4"
@@ -131,20 +139,20 @@ import "../styles/home.css";
             vector-effect="non-scaling-stroke"
           />
         </svg>
-        <ul aria-label="Service IPs">
-          <li>10.250.0.10</li>
-          <li>10.250.0.11</li>
-          <li>10.250.0.12</li>
+        <ul>
+          <li>Internal tools</li>
+          <li>Private APIs</li>
+          <li>Shared APIs</li>
+          <li>Client apps</li>
         </ul>
       </div>
     </div>
   </section>
   <section class="wrap setup" aria-labelledby="setup-title">
-    <h2 class="rays" id="setup-title">Manage the gateway with kubectl</h2>
+    <h2 class="rays" id="setup-title">Publish with a Service label</h2>
     <p>
-      Select nodes and Services in one Kubernetes manifest. Nektar creates the
-      Connect attachments and keeps the AWS peers, GRE tunnels and Cilium
-      configuration in sync as your cluster changes.
+      Your platform team sets the gateway rules. Application teams add a label
+      to publish an existing Service and remove it to withdraw the route.
     </p>
     <CtaLink
       to="/docs/gateway/#define-the-gateway"

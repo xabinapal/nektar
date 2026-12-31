@@ -1,25 +1,32 @@
 ---
-title: Maintenance
-description: Move gateway traffic, update Nektar or Cilium, and remove a gateway while the components that own its resources are available.
+title: Change a gateway
+description: Move traffic to new nodes or replace a gateway when its connection settings must change.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
 
-Before a change, record the active peer IDs, route tables and Service path counts. [Send requests](../verify/) from each client network. Repeat these checks after each step that changes the set of paths.
+Before a change, record the active peer IDs, route tables and Service path counts for **each** gateway on the affected nodes. [Send requests](../verify/) from each client network. Repeat these checks after each step that changes the set of paths.
 
 ## Move traffic to other nodes
 
 A cordon prevents new assignments. It keeps existing peers active. Removing a node from the gateway selector can withdraw its routes immediately.
 
-1. Label the new nodes for the Agent. Keep the old labels. Check that the Agent and Cilium run on all new nodes.
+If the gateway uses the same label as the Agent, first give the current nodes a [separate pool label](../placement/#use-dedicated-nodes). Switch the gateway selector to that label and verify that the same nodes still serve traffic. The Agent must stay on the old nodes to remove their tunnels.
+
+1. Label the new nodes for the Agent and the new pool. Keep the old labels. Check that the Agent and Cilium run on all new nodes.
 2. For each `Local` Service, place ready endpoints on the new nodes.
 3. Extend the gateway selector to include both pools. With `Fixed`, increase `replicas` in the same change to cover the combined set. Allow space for the extra peers, attachments and inside networks.
 4. Check each new tunnel, both BGP sessions and the Service routes. Confirm replies on the new paths.
 5. Narrow the selector to the new pool. Reduce the fixed replica count in the same change. Keep at least two eligible nodes.
-6. Wait for the old tunnels and leases to disappear. Then remove the Agent label from nodes that no gateway uses.
+6. Wait for the old tunnels and leases to disappear. Check all gateways that share the nodes.
 
-<Snippet code={`kubectl get nektartunnels,nektaraddressleases
-kubectl label node worker-a nektar.dvzr.io/gateway-candidate-`} />
+<Snippet code="kubectl get nektartunnels,nektaraddressleases" />
+
+Remove the candidate label only when no gateway uses the node. Update the node group or bootstrap configuration too.
+
+<Snippet code={`kubectl label node "$NODE" nektar.dvzr.io/gateway-candidate-`} />
+
+During a planned handoff, Nektar checks both BGP sessions and the Cilium advertisement on each replacement node with addresses to publish. If Transit Gateway reports a session down, Nektar waits even when Cilium reports both sessions up. When both [route counters](../troubleshooting/#check-the-live-route-counts) are available, each must match `expectedIPv4`.
 
 A path change can interrupt a persistent connection. Check both new connections and any long-lived application sessions.
 
@@ -27,69 +34,29 @@ A path change can interrupt a persistent connection. Check both new connections 
 
 Create a replacement when you change the transit gateway, transport, route tables, inside pool, local ASN or return networks. You can edit the Service and node selectors on the existing gateway.
 
-Use a separate node pool and a new gateway name for a parallel replacement. Start with a distinct Service label and a test address. Verify the new client and return routes. Move the intended Services to the new selector and recheck both allowed and excluded networks. Remove the old gateway after traffic has moved.
+If the replacement uses a new transport or different route tables, [extend the Controller role](../aws/#extend-the-role-to-another-gateway) first. Keep the existing permissions until Nektar has removed the old Connect attachments.
 
-If both gateways must use the same nodes, plan an interruption. Remove the original gateway completely before you reuse its nodes.
+Two gateways on the same transit gateway require separate node pools while both are active. For different transit gateways, check whether they can [share nodes](../placement/#share-gateway-nodes).
 
-## Upgrade Nektar
+If you need to reuse the same nodes and the gateways cannot share them, schedule an interruption. [Remove the old gateway](../uninstall/#remove-a-gateway) and wait for cleanup before reusing its nodes.
 
-The [chart and application releases](../releases/) are independent. First [check both images](../helm/#inspect-an-installation). Record the Helm revision and save the current values.
+If you can run both gateways in parallel, move traffic in stages.
 
-<Snippet code={`helm -n nektar-system history nektar
-helm -n nektar-system get values nektar -o yaml > nektar-previous.yaml`} />
+1. Create the replacement with a new name, a distinct Service label and a test address.
+2. Verify the new client and return routes.
+3. Move the intended Services to the new selector and recheck both allowed and excluded networks.
+4. [Remove the old gateway](../uninstall/#remove-a-gateway) after traffic has moved.
 
-[Download the chart](../install/#download-the-chart) in the same terminal. Stop after `helm show chart`. Compare its `appVersion` and defaults with your current settings. Update `nektar-values.yaml` and review any [image tag overrides](../helm/#images).
+## Change transit gateway CIDRs
 
-### Review the CRDs
+Nektar keeps existing peers and Service routes when you add or remove an unused, non-overlapping IPv4 block. Each peer keeps its assigned GRE address.
 
-Helm installs [custom resource definitions](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/) on first installation. It leaves them in place on upgrade. Use the same downloaded chart for the CRDs and workloads.
+Before you [change the blocks in AWS](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ModifyTransitGatewayOptions.html), check the [current blocks](../aws/#check-the-transport) on every transit gateway that shares the nodes.
 
-<Snippet code={`helm show crds "$CHART" > nektar-crds.yaml
-kubectl diff --server-side -f nektar-crds.yaml`} />
+- **Add a block.** Choose a range that is separate from all return networks and other transit gateway blocks on those nodes. Prepare the [node subnet routes](../aws/#add-the-vpc-routes) and allow GRE for the new block before AWS assigns addresses from it.
+- **Remove a block.** [Inspect the leases](../recovery/#inspect-the-reservation). Check each peer’s `status.transitGatewayOuterAddress` and confirm in AWS that no resource still uses the block. The lease’s `spec.transitGatewayCIDRs` records the blocks at reservation time.
 
-Exit code `0` means the definitions match. Exit code `1` means they differ. Review the changes, especially new required fields and validation rules. Resolve any error before you proceed.
+After the change, check `AssignmentsResolved` and [verify the routes and client traffic](../verify/) on each gateway.
 
-If the CRDs changed, apply them first.
-
-<Snippet code="kubectl apply --server-side -f nektar-crds.yaml" />
-
-### Upgrade the workloads
-
-export const upgrade = `helm upgrade nektar "$CHART" \\
-  -n nektar-system -f nektar-values.yaml --wait
-kubectl -n nektar-system rollout status deployment/nektar-controller
-kubectl -n nektar-system rollout status daemonset/nektar-agent`;
-
-<Snippet code={upgrade} />
-
-Check the active Controller, fresh Agent observations and Service path counts. Repeat the client checks. If you need to revert, check the previous workload version against the installed CRDs. Use `helm rollback nektar REVISION -n nektar-system --wait` with the revision from the history. Keep the current CRDs.
-
-## Upgrade Cilium
-
-Replace the Cilium Pod on one gateway node at a time. Wait for the two device links, both BGP sessions, the expected next hops and a successful client response through that node. Pod readiness can precede route recovery. Continue with the next node only after the path works.
-
-## Remove a gateway
-
-This step withdraws all Service advertisements on the gateway. Record the Connect IDs before you delete it. Keep the Controller role, Agents, Cilium and the original nodes available until deletion finishes.
-
-<Snippet code={`kubectl -n apps get nektargateway private -o json | jq .status.attachments
-kubectl get nektartunnels,nektaraddressleases
-kubectl -n apps delete nektargateway private --wait=false
-kubectl -n apps wait --for=delete nektargateway/private --timeout=30m`} />
-
-Nektar withdraws the routes, waits for Cilium to release the BGP instances and asks the Agents to remove the host configuration. It removes the Connect peers, releases the reservations and deletes empty Connect attachments.
-
-A kubectl timeout ends the wait. Cleanup can still be in progress. Inspect [the conditions](../troubleshooting/#deletion-or-replacement-stops) before you proceed. In AWS, check that the recorded peers and Connect attachments are gone. The VPC transport and client attachments stay in place.
-
-## Uninstall Nektar
-
-Remove each remaining gateway with the preceding procedure. Check **all namespaces** before you uninstall the operator.
-
-<Snippet code={`kubectl get nektargateways -A
-kubectl get nektartunnels,nektaraddressleases`} />
-
-When all three lists are empty, uninstall the chart.
-
-<Snippet code="helm uninstall nektar --namespace nektar-system --wait" />
-
-Helm retains the CRDs. Remove the [sample Service and pool](../services/#remove-the-example) if you created them. Remove any unused candidate labels. If you created the example IAM role only for this installation, delete its `nektar-connect` inline policy and then the role. Review the VPC routes and tables that you created separately.
+- If a new block conflicts with another gateway on a shared node, both gateways can report [InvalidReturnNetworks](../troubleshooting/#routing-settings-fail) and withdraw routes on that node. Resolve the overlap to restore the routes.
+- If a peer’s address falls outside the current blocks, Nektar withdraws that peer’s routes. Check the named lease before you [approve a replacement](../recovery/#permit-a-disruptive-replacement).

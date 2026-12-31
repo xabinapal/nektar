@@ -10,14 +10,6 @@ html.show--consent {
   overflow-y: auto;
 }
 
-html.show--consent :is(.nav-sheet.is-open, .site-search-dialog) {
-  bottom: var(--consent-space);
-}
-
-html.show--consent .site-search-dialog {
-  max-height: min(40rem, calc(100dvh - var(--consent-space) - 2rem));
-}
-
 html.show--preferences {
   overflow-y: hidden;
 }

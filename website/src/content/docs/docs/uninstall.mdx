@@ -1,0 +1,42 @@
+---
+title: Uninstall Nektar
+description: Retire one gateway or remove Nektar from the cluster. Keep the Controller and Agents running until they finish cleaning up AWS and the nodes.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+## Remove a gateway
+
+Keep the Controller role, Agents, Cilium and original nodes available until cleanup finishes. Set `GATEWAY` to the gateway name. Record the gateway UID and its Connect attachments.
+
+<Snippet code={`kubectl get nektargateway "$GATEWAY" -o yaml`} />
+
+[List the leases for that UID](../recovery/#inspect-the-reservation) and record their peer IDs. A peer can exist before its tunnel appears and after the tunnel disappears. Compare the list with the [AWS peers](../verify/#compare-the-peers). Use the [ownership tags](../leases/#match-aws-ownership) to identify resources with unconfirmed IDs.
+
+If other gateways share the nodes, keep checking traffic through them. When clients can stop using this gateway, delete it.
+
+<Snippet code={`kubectl delete nektargateway "$GATEWAY" --wait=false
+kubectl wait --for=delete "nektargateway/$GATEWAY" --timeout=30m`} />
+
+Nektar withdraws the routes, waits for Cilium to release the BGP instances and asks the Agents to remove the host configuration. It removes the Connect peers, releases the reservations and deletes empty Connect attachments.
+
+A kubectl timeout ends the wait. Cleanup can still be in progress. Inspect [the conditions](../troubleshooting/#deletion-or-replacement-stops) before you proceed. In AWS, check that the recorded peers and Connect attachments are gone. The VPC transport and client attachments stay in place.
+
+For shared nodes, verify the remaining tunnels and BGP instances. Keep the Agent labels and shared Cilium configuration in place.
+
+## Uninstall the chart
+
+Remove each remaining gateway with the preceding procedure. Check the three cluster-wide resource lists before you uninstall the operator.
+
+<Snippet code={`kubectl get nektargateways
+kubectl get nektartunnels,nektaraddressleases`} />
+
+When all three lists are empty and AWS has removed the recorded Connect resources, uninstall the chart.
+
+<Snippet code="helm uninstall nektar --namespace nektar-system --wait" />
+
+Helm retains the CRDs. The Services and their IP assignments stay in the cluster.
+
+- Remove unused publication and candidate labels, including labels on node groups.
+- Review the [Cilium settings](../cilium/). Restore previous values for external ClusterIP access, devices and BGP only if no other workloads need the changes. Roll out and verify any changes.
+- If the Controller role was dedicated to Nektar, delete its `nektar-connect` inline policy and then the role. Review the VPC routes and tables you created separately.

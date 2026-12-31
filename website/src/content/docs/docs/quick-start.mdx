@@ -1,77 +1,90 @@
 ---
 title: Quick start
-description: Send TCP and UDP requests to one Service IP through two gateway nodes. See which node takes the traffic when a path fails. You need no AWS account.
+description: Install Nektar on EKS and connect your cluster to AWS Transit Gateway. You need an AWS IAM role for the Controller.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
+import values from "../../../data/eks-values.yaml?raw";
+import gateway from "../../../data/gateway.yaml?raw";
 
-Run Kubernetes in Docker with [kind](https://kind.sigs.k8s.io/). The cluster runs Cilium and Nektar. A simulator handles the AWS API calls. A Linux router exchanges routes with Cilium and forwards the packets.
+## Check prerequisites
 
-## Prepare your machine
+This guide uses kubectl and Helm 4. For self-managed Kubernetes on EC2, see [Install Nektar](../install/).
 
-Use macOS or Linux. Install Git, Make, curl, Go, Docker with Buildx, kubectl, Helm 4 and jq. The Go toolchain can download the version required by the release.
+- **Cluster.** Kubernetes 1.31 or later and Cilium 1.19 or later in `kube-system`. Check your [installation permissions](../requirements/#cluster-permissions).
+- **Gateway nodes.** At least two Ready, schedulable nodes with [Linux 5.10+ or equivalent backports](../requirements/#cluster-compatibility).
+- **AWS network.** [Prepare the transit gateway, VPC attachment and route tables](../aws/) in the same account and Region. The attachment must cover the selected nodes’ Availability Zones.
 
-<Snippet code={`go version
-docker info
-docker buildx version
-kubectl version --client
-helm version --short
-jq --version`} />
+<Snippet code={`kubectl config current-context
+kubectl get nodes -L topology.kubernetes.io/zone`} />
 
-Check that the Docker server runs Linux containers. Its kernel must support GRE and BPF. Allow several GiB for the images and build cache. Keep the network `203.0.113.0/24` available for the test client.
+## Create the AWS IAM role
 
-The example creates a kind cluster named `nektar` and two Docker networks, `nektar` and `nektar-clients`. Use a Docker environment where those names are free.
+[Create the Controller role and permissions policy](../aws/#create-the-controller-iam-role) to manage Connect attachments and peers. The role must trust `nektar-system/nektar-controller`, the service account that Helm creates.
 
-## Get the latest release
+## Configure Cilium
 
-Run these commands in the same terminal. They select the latest [application release](https://github.com/dvzrio/nektar/releases/latest).
+Enable the BGP control plane in your existing Cilium installation.
 
-export const source = `TAG=$(curl -fsSL https://api.github.com/repos/dvzrio/nektar/releases/latest | jq -er .tag_name)
-git clone --branch "$TAG" --depth 1 https://github.com/dvzrio/nektar.git
-cd nektar
-git describe --tags --exact-match
-go version`;
+export const bgp = `bgpControlPlane:
+  enabled: true`;
 
-<Snippet code={source} />
+<Snippet label="YAML" code={bgp} />
 
-Check the release tag and the Go version. If you manage Go manually, install the version on the `go` line in `go.mod`. Run the remaining commands from this directory.
+Keep automatic device detection. If you restrict devices, [include the GRE interfaces](../cilium/#select-the-tunnel-devices) with `nkt+`.
 
-## Start the cluster
+If Cilium replaces kube-proxy and you plan to publish cluster IPs, [enable external access](../cilium/#allow-external-clusterip-traffic) with `bpf.lbExternalClusterIP: true`.
 
-<Snippet code="make dev-up" />
+[Apply any changes](../cilium/#apply-the-settings) and wait for Cilium to finish rolling out.
 
-This command creates two nodes, installs Cilium, builds the Nektar images and installs the Helm chart. It starts a router, a client and the example application, `echo`. The first run downloads the images and build tools.
+<Snippet code="kubectl -n kube-system rollout status daemonset/cilium" />
 
-## Check the Service
+## Install Nektar
 
-<Snippet code={`make dev-status
-kubectl --kubeconfig .local/kubeconfig get service echo`} />
+Label only the nodes that should connect to this transit gateway. Replace `NODE_NAME` for each node or [set the label on the node group](../install/#label-the-nodes).
 
-Look for two `Ready` nodes. For `echo`, check that `EXTERNAL-IP` is `198.51.100.10`. Cilium has assigned the IP. The list of Nektar gateways is still empty, so the router has no route to it yet.
+<Snippet code={`kubectl label node NODE_NAME nektar.dvzr.io/gateway-candidate=true
+kubectl get nodes -l nektar.dvzr.io/gateway-candidate=true`} />
 
-## Check both paths
+Set `ROLE_ARN` to the ARN of the [Controller role](#create-the-aws-iam-role) and `AWS_REGION` to the transit gateway Region.
 
-<Snippet code="make test-kind" />
+export const install = `helm install nektar oci://ghcr.io/dvzrio/charts/nektar \\
+  --namespace nektar-system --create-namespace \\
+  --wait --values - <<EOF
+${values.trimEnd()}
+EOF`;
 
-The test creates a gateway and two Connect peers. It checks recovery from several failures before it sends traffic. Look for lines that start with `tcp replies` and `udp replies`.
+<Snippet code={install} />
 
-The client sends 32 requests per protocol in each round. The router counts the replies on the two tunnels, `gre1` and `gre2`. Here are the TCP results from one run.
+<Snippet code="kubectl -n nektar-system get deployment,daemonset" />
 
-| Test step | Replies on `gre1` | Replies on `gre2` |
-| --- | --- | --- |
-| Both paths available | 15 | 17 |
-| One BGP session down on the first peer | 15 | 17 |
-| Both sessions down on the first peer | 0 | 32 |
-| Both sessions restored | 22 | 10 |
+Expect `nektar-controller` to show `READY 2/2` and one Ready `nektar-agent` per labeled node.
 
-Your counts can differ. The important change is the third row. One BGP session can keep a path active. When the peer loses both sessions, all new requests use the other path. Check for the same change in the UDP counts.
+## Create a gateway
 
-The test checks isolation across four routing tables. It then removes the gateway and simulator. The cluster and Service stay up. If the test stops, keep the first error and [inspect the local cluster](../troubleshooting/#local-cluster).
+A cluster-scoped `NektarGateway` connects the selected nodes to one transit gateway. With `mode: All`, Nektar creates a Connect peer for each matching node, including nodes you label later. Each [billable Connect attachment](../placement/#plan-spare-capacity) supports up to four peers.
 
-## Clean up
+Save this as `gateway.yaml`. Substitute your transit gateway and VPC attachment IDs, reply table (`association`), request table (`propagation`) and client prefixes (`returnCIDRs`). Use a local ASN different from the transit gateway ASN.
 
-Delete the local cluster, the router, the client and the Docker networks that the example created.
+<Snippet label="YAML" code={gateway} />
 
-<Snippet code="make dev-down" />
+<Snippet code="kubectl apply -f gateway.yaml" />
 
-Read [Architecture](../architecture/) to follow a packet through the tunnel. To test node selection with a larger cluster, see [Local tests](../testing/).
+## Verify the gateway
+
+export const verify = `kubectl wait --for=condition=HostsObserved \\
+  nektargateway/private --timeout=30m
+kubectl get nektargateway private
+kubectl get nektargateway private -o yaml`;
+
+<Snippet code={verify} />
+
+`HostsObserved` confirms the GRE interfaces and return routes. `DESIRED`, `ASSIGNED` and `OBSERVED` should match the number of selected nodes.
+
+Wait for two established neighbors per node in `status.bgp`. `ServiceCoverage` reports `NoServices` until you publish a Service.
+
+## Next steps
+
+- [Publish an existing Service](../services/)
+- [Configure a gateway](../gateway/)
+- [Troubleshoot missing sessions](../troubleshooting/#bgp-stays-down)

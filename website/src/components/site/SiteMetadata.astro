@@ -20,11 +20,9 @@ const jsonLd = [
 <style is:inline>
 @layer theme, base, starlight, components, utilities;
 </style>
-{fontPreloads(Astro.url.pathname.slice(base.length), structuredData).map(
-  (font) => (
-    <link rel="preload" href={font} as="font" type="font/woff2" crossorigin />
-  ),
-)}
+{fontPreloads(Astro.url.pathname.slice(base.length)).map((font) => (
+  <link rel="preload" href={font} as="font" type="font/woff2" crossorigin />
+))}
 <link rel="icon" href={favicon} type="image/svg+xml">
 <link rel="apple-touch-icon" href={appleTouchIcon}>
 <link rel="manifest" href={`${base}/manifest.webmanifest`}>

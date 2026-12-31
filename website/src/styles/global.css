@@ -1,8 +1,5 @@
 @import "tailwindcss" source(none);
-@import "./theme.css";
+@import "./tokens.css";
 @import "./base.css";
-@import "./typography.css";
-@import "./actions.css";
 @import "./scrollbars.css";
-@import "./nav.css";
 @source "../";

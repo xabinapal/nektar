@@ -1,3 +1,4 @@
+import { parse } from "yaml";
 import { base, expect, test } from "./site-fixture";
 
 test("packet direction changes the steps and their descriptions even with motion reduced", async ({
@@ -30,16 +31,19 @@ test("snippets support copying, selection and keyboard scrolling on overflow", a
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(`${base}/docs/quick-start/`);
   const copy = page.getByRole("button", { name: "Copy code" });
+  const last = page.locator("pre code").last();
   await copy.last().press("Enter");
   await expect(copy.last()).toHaveText("Copied!");
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-    "make dev-down",
+    await last.textContent(),
   );
+  await page.keyboard.press("Tab");
+  await expect(page.locator('main a[href="#next-steps"]')).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(
     page
       .getByRole("main")
-      .getByRole("link", { name: "Architecture", exact: true }),
+      .getByRole("link", { name: "Publish an existing Service" }),
   ).toBeFocused();
   await page.goto(`${base}/docs/gateway/`);
   await page.setViewportSize({ width: 320, height: 900 });
@@ -61,5 +65,7 @@ test("snippets support copying, selection and keyboard scrolling on overflow", a
   await expect(select).toHaveText("Selected");
   const selected = await page.evaluate(() => window.getSelection()?.toString());
   expect(selected).toBe(await manifest.locator("pre code").textContent());
-  expect(selected).toContain("\nspec:\n  aws:\n    transitGatewayID:");
+  expect(
+    parse(selected ?? "").spec.aws.transitGatewayConnect.transitGatewayID,
+  ).toMatch(/^tgw-/);
 });

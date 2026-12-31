@@ -144,16 +144,16 @@ test("the chapter list and next and previous links follow the same order", async
   ).toEqual(chapters.map(({ id }) => `${base}/${id}/`));
   await expect(nav.locator('[aria-current="page"]')).toHaveText("Quick start");
   const turns = page.getByRole("navigation", { name: "Adjacent chapters" });
-  await turns.getByRole("link", { name: /Next/ }).click();
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText(
-    "Architecture",
-  );
   await turns.getByRole("link", { name: /Previous/ }).click();
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+    "Nektar overview",
+  );
+  await turns.getByRole("link", { name: /Next/ }).click();
   await expect(page).toHaveURL(`${base}/docs/quick-start/`);
   const sections = page.getByRole("navigation", { name: "On this page" });
-  const end = sections.getByRole("link", { name: "Clean up" });
+  const end = sections.getByRole("link", { name: "Next steps" });
   await end.click();
-  await expect(page.locator("#clean-up")).toBeInViewport();
+  await expect(page.locator("#next-steps")).toBeInViewport();
   await expect(end).toHaveAttribute("aria-current", "location");
   await page.setViewportSize({ width: 1440, height: 3600 });
   const second = sections.getByRole("link").nth(1);
@@ -171,15 +171,15 @@ test("search opens a matching section and restores chapters on clear @subpath", 
   const query = dialog.getByRole("searchbox", { name: "Search terms" });
   const clear = dialog.getByRole("button", { name: "Clear search" });
   await expect(clear).toBeHidden();
-  await query.fill("prepare your machine");
+  await query.fill("check prerequisites");
   const match = dialog.locator(
-    `a[href="${base}/docs/quick-start/#prepare-your-machine"]`,
+    `a[href="${base}/docs/quick-start/#check-prerequisites"]`,
   );
   await expect(match).toBeVisible();
   await query.press("ArrowDown");
   await expect(dialog.getByRole("link").first()).toBeFocused();
   await match.press("Enter");
-  await expect(page.locator("#prepare-your-machine")).toBeInViewport();
+  await expect(page.locator("#check-prerequisites")).toBeInViewport();
   await page.keyboard.press("Control+k");
   await expect(query).toHaveValue("");
   await query.fill('"zqxvjklmp"');

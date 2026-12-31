@@ -1,0 +1,9 @@
+controller:
+  serviceAccount:
+    annotations:
+      eks.amazonaws.com/role-arn: "$ROLE_ARN"
+  env:
+    - name: AWS_REGION
+      value: "$AWS_REGION"
+    - name: AWS_EC2_METADATA_DISABLED
+      value: "true"

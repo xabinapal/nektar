@@ -1,87 +1,48 @@
 ---
 title: Build from source
-description: Build the Controller and Agent from source. Find the code that owns a change and run the checks for that part of Nektar.
+description: Build the Nektar Controller and Agent, regenerate the Kubernetes API files and prepare a pull request.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
 
-To change Nektar, start with the default branch. Build the two programs, then [write your first test](../first-test/). If you want to send traffic through a local cluster, use the [Quick start](../quick-start/).
+This chapter is for contributors. To install Nektar in an existing cluster, use the [Helm chart](../install/).
 
-## Build the two programs
+## Build the Controller and Agent
 
-Install Git, Make and the Go version on the `go` line in `go.mod`. For tests with the Go race detector, enable cgo and install a C compiler.
+Use Git, Make and the exact Go version in [go.mod](https://github.com/dvzrio/nektar/blob/main/go.mod). The race detector also needs cgo and a C compiler.
 
 <Snippet code={`git clone https://github.com/dvzrio/nektar.git
 cd nektar
 make bootstrap
-make build
-bin/nektar-controller --version
-bin/nektar-agent --version`} />
+make build`} />
 
-`make bootstrap` checks the Go version against `go.mod` and downloads the dependencies. `make build` writes both programs and their SHA-256 files to `bin/`. Both version commands should show `dev commit=unknown build_date=unknown`. The Agent needs Linux to configure a tunnel.
+The build writes `nektar-controller`, `nektar-agent` and their SHA-256 checksums to `bin/`. Use `make build-controller` or `make build-agent` for a single binary. The Agent configures tunnels on Linux.
 
-Run `make help` to see the targets. To build only one program, use `make build-controller` or `make build-agent`. Use `make clean` to remove the local binaries and checksums.
+## Source layout
 
-## Find the code
+- `api/v1alpha1` defines the gateway, tunnel and address lease types. `charts/nektar` contains the generated CRDs and workload templates.
+- `internal/controller` selects nodes and reconciles assignments. `internal/services` resolves addresses and endpoint eligibility.
+- `internal/aws/tgwconnect` manages Connect resources and route tables. `internal/allocator` selects inside addresses.
+- `internal/cilium` manages BGP configuration and reads session state.
+- `internal/agent` manages GRE devices, host routes and tunnel observations.
 
-Follow a [gateway](../architecture/) from the API to a node. Use this sequence to decide where to make a change.
+The Controller owns AWS operations. The Agent owns host network changes. The integration suite checks these package boundaries for both Linux architectures.
 
-1. `api/v1alpha1` defines the gateway, tunnel and address lease. The chart in `charts/nektar` installs the resource definitions.
-2. `internal/controller` selects nodes and Services. It coordinates the AWS resources, tunnel assignments and Cilium configuration.
-3. `internal/allocator` selects an inside network. The Controller reserves it with a lease. `internal/awsclient` reads and changes the Connect resources and their routing state.
-4. `internal/agent` compares a tunnel assignment with the Linux devices and routes. It reports the result in the tunnel status.
-5. The Controller uses that status when it decides which routes Cilium can announce.
+## API changes
 
-`cmd/controller` and `cmd/agent` start the programs. `internal/operator` contains shared startup code. Keep the AWS SDK in the Controller and host network operations in the Agent. The import tests check both boundaries on Linux for amd64 and arm64.
-
-## Change the API
-
-Edit the Go types and validation rules in `api/v1alpha1`. Generate the copies of the Go objects and the Kubernetes custom resource definitions (CRDs).
+After editing the API types, regenerate the Go deep copies and the chart CRDs. Include the generated changes with the source changes.
 
 <Snippet code={`make generate
 git diff -- api/v1alpha1 charts/nektar/crds
 make test-integration`} />
 
-Review the changes to required fields, defaults and validation. Check whether an existing object can still be updated. Include the generated files in the same commit as the API change.
-
-The [API reference](../gateway-api/) reads the field definitions from those CRDs. Update the explanations and examples when the behavior changes.
-
-## Check a change
+## Submit a change
 
 <Snippet code={`make fmt
 make verify`} />
 
-`make verify` checks formatting and module files, runs the Go and workflow linters, runs the tests and builds both programs. The first run downloads the tools and the Kubernetes test binaries.
+`make verify` checks formatting and modules, runs linters and tests, and builds both binaries. `make ci` also checks dependencies and compares generated files with `HEAD`. See [Local tests](../testing/) for packet forwarding and [Acceptance tests](../aws-acceptance/) for live AWS checks.
 
-After you commit generated files, run `make ci`. It also checks dependencies against OSV and compares the generated API files with `HEAD`. For changes to packet handling, use the [kind tests](../testing/). For the AWS test harness, [run its offline checks](../aws-acceptance/#check-the-test-code-offline).
+We squash each pull request into one commit. Use a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/) title for the pull request, such as `fix(controller): preserve routes during node replacement`. The title becomes the commit subject.
 
-## Work on the simulator
-
-The development simulator implements the EC2 requests that the Controller uses in the local cluster. It has its own Go module, Makefile and Dockerfile. Run its checks from the repository root.
-
-<Snippet code="make -C simulator verify" />
-
-The application build excludes the simulator. The local cluster uses the simulator inventory to configure the external router.
-
-## Work on the website
-
-Use Node.js 26.13.1 or later in the 26.x series and npm 12.2.3 or later in the 12.x series. Keep the chart and website in the same checkout.
-
-<Snippet code="make -C website dev" />
-
-Open `http://localhost:4321`. Edit the guides in `website/src/content/docs/docs/`. Add each new page to `website/src/data/documentation.ts`. This list sets the order for navigation and search.
-
-To check the static site, stop the development server and run these commands from the repository root.
-
-<Snippet code={`cd website
-make bootstrap
-npx playwright install --only-shell chromium
-make ci`} />
-
-Use `make preview` in `website/` to check full-text search against the built pages. See the [website instructions](https://github.com/dvzrio/nektar/tree/main/website) for configuration and deployment.
-
-## Submit a change
-
-Keep each commit focused on one change. Use a short [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/) subject such as `docs: explain gateway placement`. Include the tests and documentation for the change. Use `git commit -S -s` to sign the commit and add your sign-off.
-
-In the pull request, describe the effect on users and list the checks you ran. For a routing change, include the traffic policy, expected paths and observed replies. [Remove private data](../access/#share-diagnostic-information) before you share logs.
+Describe the effect on operators and the checks you ran. For a routing change, include the traffic policy, expected paths and observed results. [Remove private data](../access/#share-diagnostic-information) from logs before you share them.

@@ -24,7 +24,6 @@
     "@astrojs/sitemap": "3.7.4",
     "@astrojs/starlight": "0.42.10",
     "@lucide/astro": "1.89.0",
-    "alpinejs": "3.17.6",
     "astro": "7.4.13",
     "vanilla-cookieconsent": "3.3.1"
   },
@@ -34,7 +33,6 @@
     "@biomejs/biome": "2.6.9",
     "@playwright/test": "1.65.1",
     "@tailwindcss/vite": "4.3.3",
-    "@types/alpinejs": "3.17.0",
     "@types/node": "26.6.10",
     "@xmldom/xmldom": "0.9.12",
     "astro-llms-txt": "1.0.1",

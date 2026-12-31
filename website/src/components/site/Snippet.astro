@@ -8,10 +8,9 @@ interface Props {
 
 const { code, label = "Shell" } = Astro.props;
 const Icon = label === "Shell" ? Terminal : CodeXml;
-const parts =
-  label === "Go"
-    ? [code.trim()]
-    : code.trim().split(label === "YAML" ? /^(\s*[\w-]+:)/gm : /^(\S+)/gm);
+const parts = code
+  .trim()
+  .split(label === "YAML" ? /^(\s*[\w-]+:)/gm : /^(\S+)/gm);
 ---
 
 <div class="snippet not-content">

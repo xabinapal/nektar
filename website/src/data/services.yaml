@@ -1,0 +1,6 @@
+services:
+  namespaces: [apps]
+  selector:
+    matchLabels:
+      nektar.dvzr.io/publish: "true"
+  addresses: [ClusterIP]

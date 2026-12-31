@@ -31,45 +31,6 @@ for (const width of [320, 1440]) {
           () => globalThis.document.documentElement.scrollWidth,
         ),
       ).toBeLessThanOrEqual(width);
-      if (width === 1440) {
-        const reveal = page.locator(".reveal").first();
-        if (await reveal.count())
-          await expect(reveal).toHaveCSS("transform", "none");
-        for (const link of await page
-          .locator('main ul[role="list"] a.cta-link')
-          .all()) {
-          await expect(link).toHaveAccessibleName(/.+: .+/);
-        }
-      }
-      const photo = page
-        .locator(
-          'main section[class~="@container"] > .container-content.grid img[srcset]',
-        )
-        .first();
-      if (await photo.count()) {
-        await photo.scrollIntoViewIfNeeded();
-        await expect
-          .poll(() =>
-            photo.evaluate((img: HTMLImageElement) => {
-              const candidates = img.srcset.split(",").map((entry) => {
-                const [url, width] = entry.trim().split(/\s+/);
-                return {
-                  url: new URL(url, location.href).href,
-                  width: Number.parseInt(width, 10),
-                };
-              });
-              const selected = candidates.find(
-                ({ url }) => url === img.currentSrc,
-              );
-              const required = Math.min(
-                Math.ceil(img.getBoundingClientRect().width * devicePixelRatio),
-                Math.max(...candidates.map(({ width }) => width)),
-              );
-              return !!selected && selected.width >= required;
-            }),
-          )
-          .toBe(true);
-      }
     });
   }
 }

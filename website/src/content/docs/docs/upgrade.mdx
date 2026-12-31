@@ -1,0 +1,49 @@
+---
+title: Upgrade Nektar
+description: Check the chart and CRDs before upgrading the Controller and Agent. Confirm each gateway still carries traffic after the rollout.
+---
+
+import Snippet from "../../../components/site/Snippet.astro";
+
+Record the current Helm revision, export the release values and [verify connectivity](../verify/) before the upgrade.
+
+<Snippet code={`helm -n nektar-system history nektar
+helm -n nektar-system get values nektar -o yaml > nektar-upgrade.yaml`} />
+
+The chart and application have independent versions. Set `CHART_VERSION` to the target chart version.
+
+<Snippet code={`helm pull oci://ghcr.io/dvzrio/charts/nektar --version "$CHART_VERSION"
+CHART="./nektar-$CHART_VERSION.tgz"
+helm show chart "$CHART"`} />
+
+Review `nektar-upgrade.yaml` against the target chart. If you [override image tags](../helm/#images), check them against `appVersion`. The Controller and Agent must use the same application release.
+
+## Review the CRDs
+
+Helm leaves the [existing CRDs](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/) in place on upgrade. Check for changes to required fields and validation rules.
+
+<Snippet code={`helm show crds "$CHART" > nektar-crds.yaml
+kubectl diff --server-side -f nektar-crds.yaml`} />
+
+Apply any changed CRDs before upgrading the Controller and Agent.
+
+<Snippet code="kubectl apply --server-side -f nektar-crds.yaml" />
+
+## Upgrade the workloads
+
+export const upgrade = `helm upgrade nektar "$CHART" \\
+  -n nektar-system -f nektar-upgrade.yaml --wait
+kubectl -n nektar-system rollout status deployment/nektar-controller
+kubectl -n nektar-system rollout status daemonset/nektar-agent`;
+
+<Snippet code={upgrade} />
+
+Check the active Controller, fresh Agent observations and Service path counts. Repeat the client checks.
+
+The Controller Deployment uses a rolling update with `maxSurge: 0` and `maxUnavailable: 1` to release the host health port before starting the replacement. With one replica, reconciliation pauses while it restarts. The Agent DaemonSet updates separately.
+
+If a rollout stalls, inspect the [workload logs](../monitor/#find-the-logs) and the events for the affected node. A Helm rollback changes the workloads and values. It leaves the installed CRDs in place. Check schema compatibility before rolling back.
+
+## Upgrade Cilium
+
+Replace the Cilium Pod on one gateway node at a time. For each assignment on that node, confirm the [device settings](../cilium/#select-the-tunnel-devices) and wait for both BGP sessions, the expected next hops and a successful client response. Pod readiness can precede route recovery. Continue with the next node only after the path works.

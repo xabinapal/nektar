@@ -3,50 +3,33 @@ title: Access controls
 description: Decide who can publish a Service, which networks can reach the address and which permissions each workload needs.
 ---
 
-import Snippet from "../../../components/site/Snippet.astro";
-
-Treat a gateway as a network change. A namespace limits which Services the gateway selects. Clients outside that namespace can reach the published addresses through Transit Gateway.
-
 ## Control who can publish
 
-Use [Kubernetes RBAC](https://kubernetes.io/docs/concepts/security/rbac-good-practices/) to separate the following responsibilities.
+Anyone who can create or relabel a matching Service in a selected namespace can publish its IP. Review who can create, update or patch Services in those namespaces. Use admission policies to restrict publication labels or address pools.
 
-- Cluster administrators install the chart, select Agent nodes and manage Cilium.
-- Network administrators control `NektarGateway` objects, IAM roles, VPC routes and transit gateway route tables.
-- Application teams manage their Pods and Services. Grant the ability to set a publication label only to teams that can expose a Service to the configured clients.
-
-A user who can create or patch Services can usually set their labels. Use an admission policy when you need to restrict a specific label or address pool. Review changes to gateway selectors and node labels with the same care.
-
-Check your own Kubernetes permissions in the target namespace.
-
-<Snippet code={`kubectl auth can-i create nektargateways.nektar.dvzr.io -n apps
-kubectl auth can-i patch services -n apps
-kubectl auth can-i patch nodes
-kubectl auth can-i update nektaraddressleases.nektar.dvzr.io`} />
-
-Restrict direct writes to the cluster-wide tunnel and lease objects. The [recovery annotations](../recovery/) can interrupt forwarding or bypass confirmation on a lost node.
+A `NektarGateway` can change routes for several namespaces. Keep write access to gateways, nodes, tunnels and leases out of application deployment roles. Reserve [lease recovery annotations](../recovery/#inspect-the-reservation) for operators who can authorize a replacement.
 
 ## Separate client networks
 
-A BGP route identifies an IP prefix. It does not select a TCP or UDP port. When two Services share one address, advertising the address for one can make both sets of ports reachable.
+Publication applies to the whole Service IP. External ClusterIP access can also affect traffic that arrives over routes outside Nektar.
 
-1. Give Services with different access rules distinct addresses. Review [Cilium address allocation](https://docs.cilium.io/en/stable/network/lb-ipam/) before you enable IP sharing.
+1. Assign a unique IP to each published Service. Nektar blocks conflicting addresses and Services with Cilium sharing keys.
 2. Select the intended route tables explicitly. Check for other matching routes, including broader prefixes.
-3. Apply [Cilium policies](https://docs.cilium.io/en/stable/security/policy/) and application access controls. Verify the source address the Pod receives for the chosen traffic policy. GRE encapsulates packets. Use TLS or another suitable protocol if the application needs encryption.
-4. [Test from both allowed and excluded networks](../verify/#3-check-both-route-tables). Repeat after a change to the Service, gateway or route tables.
+3. Restrict access to each port with [Cilium policies](https://docs.cilium.io/en/stable/security/policy/) and application controls. Verify the source address the Pod receives for the chosen traffic policy.
+4. [Test from both allowed and excluded networks](../verify/#check-isolation). Repeat after a change to the Service, gateway or route tables.
 
 ## Limit host access
 
-The Controller runs as a non-root user on the host network. It needs the Kubernetes permissions to reconcile Nektar and Cilium resources and an [IAM role](../permissions/) for EC2. Restrict who can create Pods under its service account.
+The Controller runs as a non-root user on the host network. It reads Services and EndpointSlices across namespaces, lists CiliumNodes and reads `cilium-config`. It needs the Kubernetes permissions to reconcile Nektar and Cilium resources and an [IAM role](../aws/#create-the-controller-iam-role) for EC2. Restrict who can create Pods under its service account.
 
-The Agent uses the host network, UID `0` and `NET_ADMIN`. It creates GRE interfaces and changes the main routing table on gateway nodes. It reads the Cilium link pins through a read-only mount. Its Kubernetes role lets it read Nodes and assignments and update tunnel status.
+The Agent uses the host network, UID `0` and `NET_ADMIN`. It creates GRE interfaces and changes the main routing table on gateway nodes. Only [`agent.observeTCX`](../helm/#agent) adds a read-only host mount for Cilium device pins. Its Kubernetes role lets it read Nodes and assignments and update tunnel status.
 
 Both workloads use a read-only root file system. The chart drops all other Linux capabilities. Check the [instance profile available to host-networked Pods](https://docs.aws.amazon.com/eks/latest/userguide/iam-roles-for-service-accounts.html). The Agent needs no AWS API permissions.
 
-Restrict access to Cilium metrics to the Controller and your monitoring systems. Keep the Controller metrics listener on loopback. Use [port forwarding](../monitor/#read-controller-metrics) to inspect it.
+If you enable Cilium metrics, restrict access to the Controller and your monitoring systems. Keep the Controller metrics listener on loopback. Use [port forwarding](../monitor/#read-controller-metrics) to inspect it.
 
 ## Share diagnostic information
 
-For a support request, record the application, chart, Kubernetes and Cilium versions. Include the failing step, condition reason, number of paths and an example time in UTC.
+For a support request, record the application, chart, Kubernetes and Cilium versions. Include the failing step, condition reason, number of paths and the time of the failure in UTC.
 
 Remove credentials, account identifiers, private addresses and customer traffic from public reports. For a security issue, use a private reporting channel with the project maintainers. Keep the details out of public issues.

@@ -136,10 +136,6 @@ button,
   line-height: 1.15;
   box-shadow: var(--lift);
 }
-.cta-link:is(.button, .text-link) {
-  white-space: normal;
-  text-underline-offset: 0.2em;
-}
 a.button {
   color: inherit;
   text-decoration: none;

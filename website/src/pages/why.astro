@@ -10,7 +10,7 @@ import Site from "../layouts/Site.astro";
 <Site
   path="/why/"
   title="Why Nektar?"
-  description="Give private networks access to Kubernetes Services through AWS Transit Gateway. Publish new Services from Kubernetes and let Nektar manage the Connect infrastructure."
+  description="Use Transit Gateway and Cilium to give private clients a route to Kubernetes Service IPs across namespaces."
 >
   <div class="wrap why">
     <h1 class="rays">Why Nektar?</h1>
@@ -39,16 +39,15 @@ import Site from "../layouts/Site.astro";
         <image href={spark} x="482" y="347" width="15" height="20" />
       </svg>
       <div class="answer">
-        <h2>Use the network you already run</h2>
+        <h2>Keep the IP your Service already has</h2>
         <p>
-          Your company uses AWS Transit Gateway to connect VPCs, offices and
-          data centers. When you move an internal application to Kubernetes, its
-          clients can reach it over that same private network.
+          If your private networks already connect through Transit Gateway, you
+          can use it to reach Kubernetes Services at their cluster IPs.
         </p>
         <p>
-          Nektar connects your cluster to Transit Gateway. Cilium assigns a
-          private IP to your Kubernetes LoadBalancer Service. Clients use that
-          IP without a dedicated AWS load balancer.
+          Nektar connects your cluster to Transit Gateway. Cilium advertises the
+          addresses you choose. Clients inside and outside Kubernetes can use
+          the same IP, without a dedicated load balancer for each Service.
         </p>
         <CtaLink
           to="/docs/quick-start/"
@@ -58,62 +57,61 @@ import Site from "../layouts/Site.astro";
       </div>
     </div>
     <div class="explanation">
-      <h2>Publish a Service with a label</h2>
+      <h2>Share a connection across namespaces</h2>
       <p>
-        Your network team reserves a range of private IPs and routes it to
-        Transit Gateway from each client VPC. Your platform team sets up a
-        Nektar gateway in the application namespace and chooses a label.
+        The first Service needs a path into the cluster. The next one can reuse
+        it. With the network routes in place, an application team can publish a
+        Service by adding a label in its own namespace.
       </p>
       <p>
-        The application team adds the label to a Service. Cilium advertises its
-        address to Transit Gateway. The team can publish the next Service
-        without asking for a route change in every client VPC.
+        The platform team decides which namespaces, labels and address types
+        qualify. Nektar manages the Connect attachments, peers and tunnels.
+        Removing the label withdraws the Service route while the other Services
+        keep using the connection.
       </p>
-      <h2>Choose which networks learn the routes</h2>
+      <h2>Give each network its own routes</h2>
       <p>
-        Your operations team needs to reach monitoring Services from the office.
-        The office network and the development VPCs use separate route tables on
-        the same transit gateway.
-      </p>
-      <p>
-        Publish the monitoring routes to the office route table. The development
-        VPCs receive no monitoring routes from this gateway.
-      </p>
-      <h2>Keep Service IPs when you replace nodes</h2>
-      <p>
-        A cluster upgrade can replace every gateway node. Clients keep their
-        connection settings because the IP belongs to the Service.
+        A shared API might need a route from every office, while an
+        administration endpoint needs a route only from the operations network.
+        Give each network a gateway with its own Service selection. Gateways for
+        different transit gateways can share the same nodes.
       </p>
       <p>
-        You select the nodes in Kubernetes. Nektar manages the Connect
-        attachments in AWS. For each new gateway node, it creates a Connect
-        peer, sets up a GRE tunnel on Linux and configures BGP sessions in
-        Cilium.
+        Each published IP can have several equal-cost paths into the cluster.
+        Transit Gateway distributes flows across the nodes. The cluster picks
+        the backend. When you replace a node, Nektar sets up the tunnel and BGP
+        sessions on the new node. Clients keep using the same Service IP.
       </p>
-      <h2>Share one connection across applications</h2>
+      <h2>Compare costs across all your Services</h2>
       <p>
-        Each gateway node uses one Connect peer. You can publish more TCP and
-        UDP Services on that gateway without adding peers or attachments.
-      </p>
-      <p>
-        AWS supports{" "}
+        AWS charges by the hour for each Connect attachment. The number of
+        gateway nodes determines how many peers you need. You can have{" "}
         <a
           href="https://docs.aws.amazon.com/vpc/latest/tgw/transit-gateway-quotas.html"
           >four peers per Connect attachment</a
-        >. When you add a fifth gateway node, Nektar creates a second
-        attachment. AWS charges{" "}
-        <a href="https://aws.amazon.com/transit-gateway/pricing/"
-          >by the hour for each attachment</a
-        >.
+        >, so a fifth node needs another attachment.
       </p>
       <p>
-        For applications that need TLS termination or HTTP routing by hostname,
-        use the{" "}
+        Include the{" "}
+        <a href="https://aws.amazon.com/transit-gateway/pricing/"
+          >traffic charges on the underlying VPC attachment</a
+        >{" "}and the cost of the gateway nodes. Compare that total with the
+        cost of the load balancers your Services would otherwise use.
+      </p>
+      <h2>Choose the right entry point</h2>
+      <p>
+        Use a cluster IP when the client network can route to it. If two
+        clusters use overlapping addresses, you can publish a separate private
+        ingress IP instead.
+      </p>
+      <p>
+        For TLS termination or HTTP routing by hostname, use an Application Load
+        Balancer with the{" "}
         <a
           href="https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/"
           >AWS Load Balancer Controller</a
-        >{" "}
-        in the same cluster.
+        >. You can use both operators in the same cluster and choose how clients
+        reach each application.
       </p>
       <CtaLink
         class="text-link"

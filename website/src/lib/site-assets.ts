@@ -11,9 +11,6 @@ export const socialImage = {
 } as const;
 
 // Only the packet examples and guides use the external monospace face.
-export function fontPreloads(
-  path: string,
-  _structuredData: object[],
-): readonly string[] {
+export function fontPreloads(path: string): readonly string[] {
   return path === "/" || path.startsWith(documentationPath) ? [mono] : [];
 }

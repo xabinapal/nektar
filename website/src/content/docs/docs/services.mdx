@@ -1,175 +1,68 @@
 ---
 title: Publish a Service
-description: Give a Service an IPv4 address. Use a label to publish that address through the gateway in the same namespace.
+description: Advertise an existing Service’s cluster IP or load balancer ingress IP through a gateway. Remove the publication label to withdraw the route.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
-
-This example uses the [gateway](../gateway/) `private` in the `apps` namespace. Its Service selector matches `expose: nektar`. Reserve `10.250.0.10` in your network plan or replace it throughout the example.
-
-## Connect an existing workload
-
-If your `LoadBalancer` Service already has an IPv4 address from Cilium, [check the Service](#check-the-service) before you add the label. Substitute your namespace, Service name, gateway name and label in the commands. For a new example, start at [Reserve one address](#reserve-one-address).
-
-If clients use an AWS load balancer today, keep that Service while you test the new route. Once you set [`loadBalancerClass`](https://kubernetes.io/docs/concepts/services-networking/service/#load-balancer-class), Kubernetes prevents you from changing it. A label cannot change which controller owns the Service.
-
-Create a second Service with a different name. Copy the Pod selector and ports from the original Service. Use the Cilium class shown below and an address from your private pool. Test the new IP from a client before you change its configuration or private DNS record. Keep the old address available until the clients have switched.
-
-## Reserve one address
-
-Cilium LoadBalancer IP Address Management (LB IPAM) assigns addresses. Nektar uses the addresses that appear in the Service status.
-
-Save the following pool as `pool.yaml`. This cluster-wide pool offers one address to `apps/echo`. If another pool already covers that address, check its [selector and allocation rules](https://docs.cilium.io/en/stable/network/lb-ipam/) and use that pool instead.
-
-export const pool = `apiVersion: cilium.io/v2
-kind: CiliumLoadBalancerIPPool
-metadata:
-  name: nektar-echo
-spec:
-  blocks:
-    - cidr: 10.250.0.10/32
-  serviceSelector:
-    matchLabels:
-      io.kubernetes.service.namespace: apps
-      io.kubernetes.service.name: echo`;
-
-<Snippet label="YAML" code={pool} />
-
-<Snippet code={`kubectl get ciliumloadbalancerippools
-kubectl apply -f pool.yaml
-kubectl get ciliumloadbalancerippool nektar-echo`} />
-
-Check that `CONFLICTING` is false.
-
-## Create an example application
-
-Save the following objects as `echo.yaml`. The Pod returns its name for each HTTP request. The Service has no publication label yet.
-
-export const application = `apiVersion: v1
-kind: Pod
-metadata:
-  namespace: apps
-  name: echo
-  labels:
-    app: nektar-echo
-spec:
-  automountServiceAccountToken: false
-  containers:
-    - name: echo
-      image: registry.k8s.io/e2e-test-images/agnhost:2.59@sha256:10ed98804c877e505e17bced991682b6fd50ab1da9cddcd19935b48d645da40a
-      args: [serve-hostname, --port=8080]
-      readinessProbe:
-        httpGet:
-          path: /
-          port: 8080
----
-apiVersion: v1
-kind: Service
-metadata:
-  namespace: apps
-  name: echo
-  annotations:
-    lbipam.cilium.io/ips: 10.250.0.10
-spec:
-  type: LoadBalancer
-  loadBalancerClass: io.cilium/bgp-control-plane
-  allocateLoadBalancerNodePorts: false
-  externalTrafficPolicy: Cluster
-  selector:
-    app: nektar-echo
-  ports:
-    - name: http
-      port: 8080
-      targetPort: 8080`;
-
-<Snippet label="YAML" code={application} />
-
-<Snippet code={`kubectl apply -f echo.yaml
-kubectl -n apps wait --for=condition=Ready pod/echo --timeout=2m`} />
+import services from "../../../data/services.yaml?raw";
 
 ## Check the Service
 
-<Snippet code={`kubectl -n apps get service echo -o yaml
-kubectl -n apps get endpointslices -l kubernetes.io/service-name=echo -o yaml
-kubectl -n apps get nektargateway private -o yaml`} />
+Set `GATEWAY` to the gateway name (`private` in the Quick start), `NAMESPACE` to the Service namespace and `SERVICE` to its name.
 
-- **Service.** Check that `spec.type` is `LoadBalancer` and `spec.loadBalancerClass` is `io.cilium/bgp-control-plane` or absent. Another controller can set a default class at admission. Look for an IPv4 address in `status.loadBalancer.ingress[].ip`. The example uses `10.250.0.10`.
-- **EndpointSlice.** Find a slice with `addressType: IPv4`. At least one entry in `endpoints` must have an address. Nektar skips entries with `conditions.ready: false` or `conditions.terminating: true`. For `Local`, check that the endpoint’s `nodeName` matches a gateway node.
-- **Gateway.** Check that `metadata.namespace` matches the Service namespace and `spec.returnCIDRs` includes the client network.
+<Snippet code={`kubectl -n "$NAMESPACE" get service "$SERVICE" -o yaml
+kubectl -n "$NAMESPACE" get endpointslices -l "kubernetes.io/service-name=$SERVICE" -o yaml
+kubectl get nektargateway "$GATEWAY" -o yaml`} />
 
-If you use `publishNotReadyAddresses: true`, check the Pod directly. Kubernetes can mark its endpoint ready before the Pod passes its readiness probe.
+Confirm that the Service has an IPv4 address and a ready endpoint. Check the [traffic policy](#choose-a-traffic-policy) and the [route to the address](../aws/#add-the-vpc-routes) from each intended network. With Cilium kube-proxy replacement, [allow external ClusterIP traffic](../cilium/#allow-external-clusterip-traffic) before you publish a cluster IP.
 
-The selector `app: nektar-echo` on the Service selects Pods. The selector `expose: nektar` on the gateway selects Services. Apply the publication label to the **Service**.
+## Set the publication rule
 
-Check [access controls](../access/#separate-client-networks) if you share an IP. A route to one IP can expose ports from other Services on that address.
+For a ClusterIP Service, add this block under `spec` in `gateway.yaml`. Replace `apps` with the Service namespace. If the gateway already selects Services, update the existing rule.
+
+<Snippet label="YAML" code={services} />
+
+Check which Services already carry the label in each selected namespace. Applying the rule can publish them immediately.
+
+<Snippet code={`kubectl -n "$NAMESPACE" get services -l nektar.dvzr.io/publish=true`} />
+
+<Snippet code="kubectl apply -f gateway.yaml" />
 
 ## Publish the address
 
-<Snippet code={`kubectl -n apps label service echo expose=nektar
-kubectl -n apps get nektargateway private -o json | jq '.status.services'`} />
+Check which other gateways use the same label before you apply it to the Service.
 
-For the two-node example, wait for `echo` to show `configuredPaths: 2` and `reason: MultiplePaths`. Nektar has configured both paths. AWS can take several minutes to propagate the route.
+<Snippet code={`kubectl -n "$NAMESPACE" label service "$SERVICE" nektar.dvzr.io/publish=true
+kubectl get nektargateway "$GATEWAY" -o yaml`} />
 
-[Check the client’s transit gateway route table](../verify/#3-check-both-route-tables) for an active `10.250.0.10/32` route through Connect. Then send a request from the client.
-
-<Snippet code="curl --fail --max-time 5 http://10.250.0.10:8080/" />
-
-Expect the reply `echo`. Leave the Service published to [verify both paths](../verify/) and the return route.
+Find the Service by namespace and name in `status.services`. Expect `addressType: ClusterIP` and its address in `ipv4`. Compare `configuredPaths` with the number of eligible nodes. Then [verify the AWS route and client traffic](../verify/).
 
 ## Choose a traffic policy
 
-Set `spec.externalTrafficPolicy` on the Service.
+Nektar uses `internalTrafficPolicy` for cluster IPs and `externalTrafficPolicy` for ingress IPs.
 
-- **Cluster** lets a gateway forward traffic to a ready Pod on another node. Use this policy with dedicated gateway nodes that do not run the application.
-- **Local** limits traffic to ready endpoints on the gateway node. For two paths, place ready endpoints on at least two selected gateway nodes. Two Pods on one node provide only one path.
+| Policy | Nodes that can advertise the address |
+| --- | --- |
+| `Cluster` | All assigned nodes while the Service has a ready IPv4 endpoint in the cluster. |
+| `Local` | Only assigned nodes with a ready local IPv4 endpoint. |
 
-The example has one Pod. With `Local`, expect `SinglePath` if the Pod runs on a selected gateway. If it runs outside the gateway pool, no gateway can publish the address. See [Node placement](../placement/) for both cases.
+For `Local`, [align placement](../placement/) with the workload. Dedicated gateway nodes without local endpoints cannot advertise that Service. Changing `internalTrafficPolicy` also affects clients inside Kubernetes.
 
-## Add a second Service
+## Use a separate ingress IP
 
-You can reuse the same gateway when both Services belong to the same namespace and serve the same client networks. For this example, reserve `10.250.0.11` as well.
+Use `LoadBalancerIP` in the gateway rule to publish an existing LoadBalancer Service. Its class must be `io.cilium/bgp-control-plane` or unset. Use an allocator such as [Cilium LB IPAM](https://docs.cilium.io/en/stable/network/lb-ipam/) for the ingress addresses.
 
-1. Copy `pool.yaml` to `inventory-pool.yaml` and `echo.yaml` to `inventory.yaml`.
-2. In both copies, replace every occurrence of `echo` with `inventory`. This changes the Pod name, Service name, pool name and selectors.
-3. Replace `10.250.0.10` with `10.250.0.11` in both copies. Keep port `8080`.
+Check `status.loadBalancer.ingress` before applying the label. Nektar selects **all** IPv4 addresses with `ipMode: VIP` or no mode, including addresses added later. It skips hostnames and proxy addresses. A shared IP can block the whole set. See [supported frontends](../gateway-api/#supported-frontends).
 
-Check the current peer IDs, then apply the copies.
-
-<Snippet code={`kubectl get nektartunnels -o wide
-kubectl apply -f inventory-pool.yaml -f inventory.yaml
-kubectl -n apps wait --for=condition=Ready pod/inventory --timeout=2m
-kubectl -n apps get service inventory`} />
-
-Check that `EXTERNAL-IP` is `10.250.0.11` before you publish.
-
-<Snippet code={`kubectl -n apps label service inventory expose=nektar
-kubectl -n apps get nektargateway private -o json | jq .status.services
-kubectl get nektartunnels -o wide`} />
-
-Expect two configured paths for each Service. The tunnel and peer IDs stay the same. In the client’s transit gateway table, check for both `/32` routes through the same Connect attachment.
-
-Run both commands from the client.
-
-<Snippet code={`curl -fsS --max-time 5 http://10.250.0.10:8080/ && echo
-curl -fsS --max-time 5 http://10.250.0.11:8080/ && echo`} />
-
-The replies are `echo` and `inventory`. The two addresses select different applications on the same port.
+Nektar does not advertise the cluster IP of a LoadBalancer Service. You can leave external ClusterIP access off when you publish only ingress IPs.
 
 ## Withdraw the address
 
-Remove the label. This keeps the Service and its address in the cluster.
+Record the published IPs and the Connect attachment IDs in `status.attachments[].id`. Removing the label withdraws the routes from every gateway that requires it. Use a distinct label per gateway to withdraw routes independently.
 
-<Snippet code="kubectl -n apps label service echo expose-" />
+<Snippet code={`kubectl -n "$NAMESPACE" label service "$SERVICE" nektar.dvzr.io/publish-
+kubectl get nektargateway "$GATEWAY" -o yaml`} />
 
-Check that `echo` leaves `status.services`. Verify that the client route table no longer has the `/32` route from this gateway. Other selected Services can continue to use the same peers.
+Before you change the Service type or reuse an address, confirm that the Service disappears from `status.services`. For each IP, [check the `/32` route](../verify/#check-the-route-tables) in every request table. The route must no longer list this gateway’s Connect attachments. Other gateways can still advertise the address.
 
-If you also published `inventory`, repeat this check with that Service and its address.
-
-## Remove the example
-
-After you withdraw the address or delete the gateway, delete the Service and Pod. Delete the pool only if you created it for this example.
-
-<Snippet code={`kubectl delete -f echo.yaml
-kubectl delete -f pool.yaml`} />
-
-If you added `inventory`, use `kubectl delete -f` to remove `inventory.yaml` and then `inventory-pool.yaml`.
+If clients should lose access, [verify isolation](../verify/#check-isolation) from those networks.

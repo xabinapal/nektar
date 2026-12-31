@@ -1,68 +1,52 @@
 ---
 title: Requirements
-description: Check the cluster, the AWS network and the client path before you install Nektar.
+description: Check Kubernetes, Cilium, gateway nodes and network access before you install Nektar.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
 
-For a local cluster, use the [Quick start](../quick-start/). For AWS, first check who owns the network. The transit gateway and the node VPC must have the **same AWS account owner**. Nektar uses an existing VPC attachment as the transport. It creates its own Connect attachments and peers.
+Use EKS or self-managed Kubernetes with Cilium on EC2. The node VPC and transit gateway must be in the same AWS account and Region. You need an existing VPC attachment and an [IAM role for the Controller](../aws/#create-the-controller-iam-role).
 
-## Tested configurations
+## Cluster compatibility
 
-The [local tests](../testing/) and [AWS acceptance tests](../aws-acceptance/) use Cilium 1.20.6 with native routing, kube-proxy replacement and the BGP control plane.
-
-| Kubernetes | Gateway nodes and Pod addresses |
+| Component | Requirement |
 | --- | --- |
-| 1.36.4 in kind | Linux containers on the Docker host. Cilium uses the Pod CIDRs from Kubernetes. |
-| 1.36 with kubeadm | Ubuntu 24.04 on EC2. Cilium uses IP addresses from AWS network interfaces. |
-| 1.36 on EKS | Managed Amazon Linux 2023 nodes. Cilium uses IP addresses from AWS network interfaces. |
+| Kubernetes | 1.31 or later. |
+| Cilium | 1.19 or later with the [BGP control plane enabled](../cilium/#enable-bgp). |
+| Linux | amd64 or arm64 with [kernel 5.10+ or equivalent backports](https://docs.cilium.io/en/stable/operations/system_requirements/). |
 
-Use the Linux amd64 or arm64 [images](../releases/) for your nodes. The AWS test clusters use amd64. Check the kernel and operating system in the output of `kubectl get nodes -o wide`. After you create a gateway, check that the [Agent sees both Cilium links](../tunnel/).
+Check that your Cilium release [supports your Kubernetes version](https://docs.cilium.io/en/stable/network/kubernetes/compatibility/).
 
-## Cluster
+## Installation tools
 
-Use a Kubernetes cluster on EC2 with Cilium as its network provider. An EKS cluster with the Amazon VPC CNI alone needs a [Cilium installation or migration](../cilium/) first.
+The installation commands use kubectl and Helm 4. The [AWS setup examples](../aws/) use AWS CLI v2.
 
-- At least two Ready Linux nodes in the attached VPC. Use separate Availability Zones when possible. The [example gateway](../gateway/) requests two nodes. The default `Fixed` placement requests three.
-- A unique `kubernetes.io/hostname` label and an internal IPv4 address for each gateway node. This address must be the primary private address on an in-use network interface in the node VPC.
-- A kernel with IPv4 GRE and BPF support. Cilium must attach to the tunnel devices through TCX. Check that Cilium mounts its BPF file system at `/sys/fs/bpf`.
-- Two schedulable nodes for the default Controller replicas. The gateway nodes can also run the Controllers.
-- An address range for private LoadBalancer Services. Cilium can allocate the addresses from a pool.
-- Access to the Kubernetes API, the EC2 API and the container registries. A workload that uses web identity also needs access to AWS STS.
+## Check the hosts
 
-Check the current context and the nodes before you change the cluster.
+<Snippet code={`kubectl version
+kubectl get nodes -o wide -L topology.kubernetes.io/zone,kubernetes.io/hostname
+kubectl get ciliumnodes -L kubernetes.io/hostname`} />
 
-<Snippet code={`kubectl config current-context
-kubectl get nodes -o wide -L topology.kubernetes.io/zone
-kubectl -n kube-system get daemonset cilium`} />
+- Provide at least two Ready, schedulable gateway candidates in the attached VPC. Spread them across Availability Zones covered by the transport. The default Controller replicas also need two separate nodes. They can run on the gateway nodes.
+- Each candidate needs a unique `kubernetes.io/hostname` label matching its CiliumNode. Its internal IPv4 address must be the primary private address on the EC2 interface at device index `0`. If `providerID` includes an instance ID, it must match the EC2 instance.
+- Reserve the `nkt` interface prefix for Nektar. Keep host network managers from reconfiguring these devices. Check the [main routing table](../routing/#return-networks) for overlaps.
+- Check for an existing Cilium BGP configuration that selects the same nodes. See [Configure Cilium](../cilium/) for device selection and external ClusterIP access.
 
 ## Cluster permissions
 
-Use an installation identity that can create a namespace, custom resource definitions (CRDs), cluster roles and role bindings. The Helm chart installs the permissions for the Controller and Agent.
+The installer must be able to create a namespace, CRDs, cluster roles and bindings, plus a Role and RoleBinding in the Cilium namespace. The Controller reads the `cilium-config` ConfigMap there.
 
-Both workloads use the host network. The Agent runs as user `0` with `NET_ADMIN`. It needs a read-only mount of `/sys/fs/bpf/cilium/devices`. Check the admission policy for `nektar-system` before you install the chart.
-
-Limit access to the gateway resources and the node labels. A change to a gateway can create AWS resources and change the routes on a node. A user who can change Service labels can select a Service for publication. Review the [access controls](../access/) with the application owners.
+Both workloads use the host network. The Agent runs as UID `0` with `NET_ADMIN`. Only the optional [TCX observation](../helm/#agent) uses a host directory. Check namespace admission policies and [control who can publish Services](../access/).
 
 ## Network access
 
-- Allow IP protocol `47` (GRE) between the transit gateway CIDR block and the gateway nodes. GRE has no TCP or UDP port.
-- Permit BGP on TCP `179` inside each tunnel. Cilium starts the connections to the two AWS addresses.
-- Allow the Controller to read Cilium metrics on TCP `9962` at the internal IPv4 address of each gateway node.
-- Reserve host TCP `9081` for Agent health checks and `9082` for Controller health checks. The kubelet must reach them. On Controller nodes, keep `127.0.0.1:8080` free for metrics.
-- Allow clients to use the Service ports. The example uses TCP `8080`. Apply your workload network policy to the application.
+| Source | Destination | Protocol or port |
+| --- | --- | --- |
+| Gateway nodes and transit gateway | Each other, for all transit gateway IPv4 blocks | GRE, IP protocol `47` |
+| Cilium on a gateway node | Both AWS neighbors inside each tunnel | TCP `179` |
+| Controller | Regional EC2 API and the identity provider, including STS for web identity | HTTPS |
+| Controller and Agent | Kubernetes API | Cluster API port |
+| Kubelet | Agent and Controller on their respective nodes | TCP `9081` and `9082` |
+| Clients | Published Service IPs | Intended Service ports and protocols |
 
-## Tools and information
-
-Install kubectl, Helm 4, the AWS CLI, jq and curl. Select the AWS account and Region that own the transit gateway and the node VPC.
-
-<Snippet code={`aws sts get-caller-identity
-aws configure list
-kubectl version --client
-helm version --short`} />
-
-Record the transit gateway ID, its Amazon-side ASN and IPv4 block. Record the **node VPC attachment** ID, the client network prefixes and the required route table IDs.
-
-Check the [AWS quotas](https://docs.aws.amazon.com/vpc/latest/tgw/transit-gateway-quotas.html) for peers, attachments and dynamic routes. Count the distinct Service IPs that each node will advertise. Each IPv4 address uses one route per advertising peer.
-
-Continue with [Prepare AWS](../aws/).
+Reserve `127.0.0.1:8080` on Controller nodes for [Controller metrics](../monitor/#read-controller-metrics). Nodes must also be able to pull the images. If you use Cilium’s optional metrics, allow the Controller to reach the [configured metrics port](../cilium/#optional-observations) on gateway nodes.

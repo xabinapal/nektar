@@ -1,36 +1,29 @@
 ---
 title: Node placement
-description: Choose which nodes can receive traffic. Set a fixed number of paths or use all matching nodes.
+description: Select gateway nodes, account for local endpoints and reserve capacity for replacements.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
 
-Two selectors control placement. The Helm value `agent.nodeSelector` determines where the Agent runs. The gateway field `spec.placement.nodeSelector` selects nodes from that pool. A node must match both selectors.
+The Helm value `agent.nodeSelector` determines where the Agent runs. The gateway field `spec.placement.nodeSelector` selects nodes from that pool. A node must match both selectors.
 
 ## Choose a mode
 
-| Mode | Result with ten matching nodes |
-| --- | --- |
-| `Fixed` with `replicas: 2` | Two peers on one attachment. Eight nodes remain available. |
-| `Fixed` with `replicas: 4` | Four peers on one attachment. Six nodes remain available. |
-| `All` | Ten peers on three attachments. |
+- **`Fixed`** limits how many nodes participate. Use this mode to reserve spare nodes or limit the number of Connect peers.
+- **`All`** uses the entire matching pool. This can improve coverage when [`Local` endpoints](../services/#choose-a-traffic-policy) move between workload nodes.
 
-Each selected node uses one peer, regardless of how many Services it advertises. AWS permits [four peers per Connect attachment](https://docs.aws.amazon.com/vpc/latest/tgw/transit-gateway-quotas.html). Nektar creates more attachments on the same transport as needed. A new gateway with ten peers distributes them across the attachments in groups of four, three and three.
-
-The number of peers sets the maximum number of paths. A `Local` Service can have fewer paths if some nodes have no local endpoint. A new Service must also wait for both BGP sessions on each peer.
-
-Changing `replicas` from four to five requires a second Connect attachment. Check [AWS quotas](https://docs.aws.amazon.com/vpc/latest/tgw/transit-gateway-quotas.html) and [attachment charges](https://aws.amazon.com/transit-gateway/pricing/) before you scale out. A rolling replacement can also need an extra attachment.
+Each assigned node uses one peer regardless of how many Services it advertises. The number of peers sets the maximum number of forwarding paths for a Service.
 
 ## Use dedicated nodes
 
-Give the candidate label to the nodes that can run the Agent. Use a second label to select a pool for one gateway.
+Keep the [Agent label](../install/#label-the-nodes) on each candidate. Add a separate pool label for the gateway.
 
-<Snippet code={`kubectl label node worker-a worker-b worker-c nektar.dvzr.io/gateway-candidate=true
-kubectl label node worker-a worker-b worker-c network-pool=private`} />
+<Snippet code={`kubectl label node "$NODE" network-pool=private
+kubectl get nodes -L network-pool,nektar.dvzr.io/gateway-candidate`} />
 
-Set this section in `gateway.yaml`. It gives the gateway two active nodes and one spare.
+To use two nodes from this pool and keep the others as spares, set `placement` on the gateway as follows.
 
-export const dedicated = `spec:
+export const placement = `spec:
   placement:
     mode: Fixed
     replicas: 2
@@ -38,42 +31,41 @@ export const dedicated = `spec:
       matchLabels:
         network-pool: private`;
 
-<Snippet label="YAML" code={dedicated} />
+<Snippet label="YAML" code={placement} />
 
-To name specific hosts, use a `matchExpressions` rule with `key: kubernetes.io/hostname`, `operator: In` and the hostname labels as `values`. Check the labels with `kubectl get nodes -L kubernetes.io/hostname`.
-
-If you taint the nodes, add matching [Agent tolerations](../helm/#dedicated-nodes). Use `externalTrafficPolicy: Cluster` when the application runs only on other nodes.
+To name specific hosts, use `matchExpressions` with `key: kubernetes.io/hostname`, `operator: In` and the hostname labels as `values`. For tainted nodes, configure [Agent tolerations](../helm/#dedicated-nodes). Use `Cluster` policy if all application endpoints run elsewhere.
 
 ## How Fixed selects nodes
 
 The default is three replicas. The minimum is two. A new gateway needs at least the requested number of Ready, eligible nodes.
 
-For Services with `externalTrafficPolicy: Local` the Controller first tries to give each Service one path. Then it tries to give each a second path. It favors different Availability Zones and keeps current peers when it can. It uses a stable order for ties. On large pools, the search considers a limited number of combinations.
+For `Local` Services, the Controller prioritizes giving each Service one path, then a second path. It favors different Availability Zones and keeps current peers when it can. It uses a stable order for ties.
 
-A change in endpoint placement can make another complete set preferable. If the current nodes remain eligible, the Controller waits 30 seconds before it starts a move. Check `status.pendingPlacement` for the new node names and the start time.
+Endpoint changes can make another set preferable. If the current nodes remain eligible, the Controller waits 30 seconds before starting a move. Check `status.pendingPlacement` for the proposed nodes and start time.
 
 ## Use all matching nodes
 
-Use `All` when the endpoints of a `Local` Service move often. The Service still needs a ready endpoint on each node that advertises it. Use [Pod topology spread constraints](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/) to keep endpoints on different nodes.
+Set `mode: All` and remove `replicas` in the same update. To return to `Fixed`, set the mode and replica count together.
 
-This example changes the gateway from `Fixed` to `All`. The patch removes `replicas` and keeps the existing selector.
+`All` counts Ready, schedulable nodes that match the selector and retains matching assigned nodes when you cordon them. The Controller then checks the transport, reservations and Cilium configuration. An incompatible candidate can block the whole placement. Narrow the selector or use `Fixed` to leave out nodes without transport coverage.
 
-export const allNodes = `kubectl -n apps patch nektargateway private --type=merge \\
-  -p '{"spec":{"placement":{"mode":"All","replicas":null}}}'`;
+Check `status.services` after any placement change. Each `Local` Service still needs a ready endpoint on each node that advertises it.
 
-<Snippet code={allNodes} />
+## Share gateway nodes
 
-To return to two replicas, set both fields together.
+Gateways on **different transit gateways** can share nodes. Each `Fixed` gateway selects its nodes independently, even with identical selectors. To use the same set, select the same pool with `All`.
 
-export const fixed = `kubectl -n apps patch nektargateway private --type=merge \\
-  -p '{"spec":{"placement":{"mode":"Fixed","replicas":2}}}'`;
+- Each transport must serve the same node VPC, account and Region and cover the node’s Availability Zone.
+- The assignments must agree on the node UID and primary address. Its hostname label must uniquely identify it in Kubernetes and Cilium.
+- Keep all return networks and transit gateway CIDR blocks mutually disjoint. Each tunnel needs a separate [inside `/29`](../routing/#inside-addresses).
+- One Nektar-managed BGP configuration selects the node. It can hold up to 16 BGP instances. Allow space for pending and draining assignments.
 
-<Snippet code={fixed} />
-
-Keep your saved manifest consistent with the live configuration. Check `status.services` after the change. Verify traffic before you remove any node from the Agent pool.
+Gateways on the **same transit gateway** need separate nodes. To reach more networks with the same Service selection, consider [propagating to additional tables](../routing/#select-route-tables) on one gateway.
 
 ## Plan spare capacity
 
-A node can serve only one Nektar gateway at a time. This limit applies across namespaces. Use disjoint pools for gateways with different route tables. `Fixed` can skip an occupied node. `All` waits if a matching node belongs to another gateway.
+AWS permits [four peers per Connect attachment](https://docs.aws.amazon.com/vpc/latest/tgw/transit-gateway-quotas.html). Nektar creates more attachments on the transport as needed. Check [attachment charges](https://aws.amazon.com/transit-gateway/pricing/) and quotas before you expand.
 
-Reserve an extra peer slot and a free `/29` for each concurrent replacement. A failed node can keep its reservation until cleanup completes. Check the [address calculation](../routing/#inside-addresses) before you [move traffic to other nodes](../maintenance/#move-traffic-to-other-nodes).
+Reserve a peer slot and a free `/29` for each concurrent replacement. [Retire the leases of permanently lost nodes](../recovery/#retire-a-permanently-lost-node) to free their slots. A move at full capacity can require another attachment. Nektar keeps working peers in place, so peers can remain spread across attachments after the move. Check `status.attachments` for the current count.
+
+The default AWS quota is **1,000 dynamic routes per Connect peer** from the node to AWS. Compare [`status.bgp[].expectedIPv4`](../monitor/#interpret-the-bgp-counts) with your quota. With `Cluster` traffic policy, each node advertises the same Service addresses. Adding nodes gives those addresses more paths.

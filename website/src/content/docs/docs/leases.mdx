@@ -1,19 +1,23 @@
 ---
 title: NektarAddressLease
-description: A lease reserves one inside network for one Connect peer. The Controller uses it to resume work after a restart or a lost AWS response.
+description: Inspect the inside network that Nektar reserves for a Connect peer and check its AWS ownership.
 ---
 
 import ApiFields from "../../../components/site/ApiFields.astro";
 import Snippet from "../../../components/site/Snippet.astro";
 
-`NektarAddressLease` is a cluster resource in `nektar.dvzr.io/v1alpha1`. Its lifetime follows the peer. The [Controller leader lease](../monitor/#read-controller-metrics) is a different Kubernetes resource.
+**Treat `NektarAddressLease` as read-only.** Nektar creates and removes these cluster-scoped reservations automatically. Configure the inside address pool on the [NektarGateway](../gateway/).
+
+Never edit the specification or delete a lease to free an address. The only operator changes are the [recovery annotations](../recovery/#inspect-the-reservation) for a failed node.
 
 ## Inspect reservations
 
-<Snippet code={`kubectl get nektaraddressleases
-kubectl explain nektaraddresslease.spec --recursive`} />
+Use the node name and Connect peer ID to identify the lease (`LEASE`).
 
-Match the node, inside CIDR and peer ID with a [tunnel](../tunnel/). Inspect the gateway reference and UID before you use a recovery procedure.
+<Snippet code={`kubectl get nektaraddressleases
+kubectl get nektaraddresslease "$LEASE" -o yaml`} />
+
+Compare `spec.gatewayRef.uid` with the gateway UID and `spec.insideCIDR` with the [tunnel assignment](../tunnel/#assignment).
 
 ## How a reservation works
 
@@ -23,14 +27,15 @@ Match the node, inside CIDR and peer ID with a [tunnel](../tunnel/). Inspect the
 4. After AWS supplies the peer ID and outer address, the Controller can issue the tunnel assignment.
 5. On removal, the Controller retains the reservation until it confirms that AWS has removed the peer.
 
-The specification is immutable. `scope` identifies the account, Region and transit gateway. `gatewayRef`, `nodeRef` and `assignmentGeneration` bind the reservation to one assignment. The other fields identify the Connect attachment, node address, ASN and inside CIDR.
+The specification is immutable. `scope` identifies the account, Region and transit gateway. `gatewayRef`, `nodeRef` and `assignmentGeneration` bind the reservation to one assignment. `vpcID` identifies the node VPC. `returnCIDRs` lists the client networks.
+
+`spec.transitGatewayCIDRs` records the IPv4 blocks at reservation time. The Controller reserves those ranges until AWS assigns the peer an outer address. It checks [node sharing](../placement/#share-gateway-nodes) against the current blocks on both transit gateways. A [block change](../maintenance/#change-transit-gateway-cidrs) leaves the original lease unchanged.
 
 ## Read the status
 
 - `creating` means the Controller must confirm the result of a peer creation request. `connectPeerID` and `transitGatewayOuterAddress` record the observed AWS values.
-- `published` records that a publication may have taken effect. The Controller must check withdrawal before it removes BGP. Use gateway status and the AWS route to check current reachability.
 - `unavailableSince` starts the replacement grace period. A lease does not expire when the period ends.
-- `draining` means retirement has started. The Controller completes the drain even if the gateway selector changes back.
+- `drainingSince` records when retirement started. The Controller completes the drain even if the gateway selector changes back.
 
 ## Match AWS ownership
 
@@ -38,7 +43,7 @@ In the VPC console, compare the tags on the Connect attachment and peer. Both ca
 
 - `managed` has the value `true`.
 - `cluster-uid` identifies the cluster’s `kube-system` namespace. `gateway-uid` identifies the specific gateway object.
-- `attachment` contains the creation token on a Connect attachment. `assignment` identifies the node assignment on a peer.
+- `attachment` contains the creation token on a Connect attachment. `assignment` contains the **lease UID** on a Connect peer. Compare it with the Kubernetes object’s `metadata.uid`.
 - `spec-hash` identifies the settings the Controller used to create the resource.
 
 The Controller checks these values before it changes resources. Editing a tag or deleting a lease can prevent it from confirming ownership. For blocked cleanup or a lost node, use [Recovery](../recovery/).

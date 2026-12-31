@@ -1,84 +1,69 @@
 ---
 title: Local tests
-description: Choose a test for your change. Check one Go package, validate the Kubernetes API or send traffic through real GRE tunnels in a kind cluster.
+description: Run the Go test suites or check real GRE forwarding and BGP routing in a disposable kind cluster.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
 
-Run these commands from the [repository root](../development/). The local tests need no AWS account.
+Run the targets from the [repository root](../development/#build-the-controller-and-agent). Local tests need no AWS credentials.
 
-## Test a decision
+## Unit and integration tests
 
-Use a unit test for node selection, route calculations, address allocation or an AWS response. [Your first test](../first-test/) shows how to check both traffic policies with one EndpointSlice.
+| Target | Coverage |
+| --- | --- |
+| `make test-unit` | Go package tests with the race detector |
+| `make test-integration` | CRD validation, address reservations and shared BGP configuration against a local API server and etcd, plus package boundaries |
+| `make test` | Both suites |
 
-<Snippet code={`go test -race ./internal/controller
-make test-unit`} />
+## Forwarding in kind
 
-The first command tests one package. The second runs the package tests for the Go API, the programs and their internal packages.
+The local lab uses a simulator for the EC2 API. Linux routers run BIRD, exchange BGP routes with Cilium and forward real traffic through GRE tunnels. A client outside the cluster checks the replies.
 
-To measure placement with 10, 100 and 1,000 Services, run the benchmark on the same machine before and after the change. Compare the time and memory per operation.
-
-<Snippet code="go test ./internal/controller -run '^$' -bench BenchmarkLocalPlacement -benchmem" />
-
-## Test the Kubernetes API
-
-<Snippet code="make test-integration" />
-
-The integration tests start a local API server and etcd. They exercise gateway validation and concurrent attempts to reserve the same inside network. They also check the [import boundaries](../development/#find-the-code) for both Linux architectures.
-
-Use `make test` to run the unit and integration tests together.
-
-## Test forwarding
-
-Use the [Quick start prerequisites](../quick-start/#prepare-your-machine). Start with a clean lab. If you have an earlier cluster from this checkout, remove it with `make dev-down` before you rebuild.
+Use Docker with Linux containers and Buildx, kubectl, Helm 4, curl and jq. The Docker host kernel must support IPv4 GRE and [Cilium](https://docs.cilium.io/en/stable/operations/system_requirements/). The lab uses the kind cluster `nektar` and Docker networks `nektar` and `nektar-clients`.
 
 <Snippet code={`make dev-up
-make test-kind`} />
+make dev-status`} />
 
-The simulator answers EC2 requests. A separate Linux router runs BIRD and exchanges BGP routes with Cilium. A client on `203.0.113.0/24` sends traffic from outside the cluster. The packets cross the router and a GRE tunnel before they reach a gateway node.
+The default lab has two nodes. Check that the nodes and workloads are Ready. On Linux, check the [router settings](#reverse-path-filtering) if the host enables reverse path filtering.
 
-The test checks the following results.
+<Snippet code="make test-kind" />
 
-- Two paths carry TCP and UDP replies for `198.51.100.10`. After both sessions on one peer stop, the other path carries new flows.
-- Two routing tables have the Service route. The two excluded tables have no path to the Service.
-- The router can forward a packet at the tunnel MTU. A larger packet with the do-not-fragment flag set produces an ICMP error.
-- The Controller handles a lost API response and a competing address reservation. The Agent repairs changes to the host configuration.
-- After deletion, the test finds no remaining assignments or owned tunnels.
-
-If a check fails, keep the first error. Inspect the router and the Kubernetes objects while the lab is still running.
+The suite checks Service selection, route isolation, packet size, TCP and UDP forwarding, BGP session loss and cleanup. For a failed check, inspect the lab before removing it.
 
 <Snippet code={`make dev-status
-kubectl --kubeconfig .local/kubeconfig get nektargateways -A -o yaml
+kubectl --kubeconfig .local/kubeconfig get nektargateways -o yaml
 kubectl --kubeconfig .local/kubeconfig get nektartunnels,nektaraddressleases`} />
 
-Once you have the results, remove the lab.
-
 <Snippet code="make dev-down" />
 
-## Test placement on ten nodes
+## Placement and recovery
 
-Allow space for ten nodes and their Cilium images. Start a new lab. Use the same node count for the whole run.
+For placement and shared gateways, start a fresh ten-node lab. It adds a second router and client network. The suite checks fixed and dynamic placement, local endpoint coverage, route withdrawal and independent forwarding through shared nodes.
 
 <Snippet code={`make dev-up KIND_NODES=10
-make test-kind`} />
+make test-kind
+make dev-down`} />
 
-The test uses three zone labels. It checks fixed replicas, all eligible nodes and explicit node names. It moves ready endpoints between nodes for a Service with [local traffic policy](../services/#choose-a-traffic-policy). A second Service receives continuous TCP and UDP requests during replacement and rollback.
+The reliability suite uses a separate ten-node lab. It interrupts the Kubernetes API, stops an Agent, replaces a node and restarts Cilium while clients send traffic. It also checks recovery from EC2 API failures.
 
-The test also gives five Services separate sets of endpoints and only four gateways. It checks the resulting coverage and changes route propagation on one attachment while traffic continues.
+<Snippet code={`make dev-up KIND_NODES=10
+make test-reliability
+make dev-down`} />
 
-## Test recovery
+If a test stops early, run `make dev-down` after inspection. Use the [acceptance tests](../aws-acceptance/) for AWS provisioning and Transit Gateway forwarding.
 
-Run the following test separately on a disposable ten-node lab. It interrupts the Kubernetes API, pauses workers, stops an Agent, replaces a Node and restarts Cilium. It also introduces EC2 API failures.
+## Reverse path filtering
 
-<Snippet code="make test-reliability" />
+If a probe times out after `Verified DF boundary`, check the lab router. The first probe uses a tunnel before BGP installs the route back to the Service IP. Linux can drop the reply even in loose mode.
 
-The client opens new TCP connections, keeps one TCP connection open and sends UDP requests. After recovery, the test requires ten consecutive replies for each allowed flow. It checks that excluded networks remain isolated. The throughput and latency results describe this local Docker environment.
+<Snippet code="docker exec nektar-router sysctl net.ipv4.conf.all.rp_filter net.ipv4.conf.default.rp_filter" />
 
-- Set `SOAK_SECONDS` to extend the Controller leader restart test.
-- To check an upgrade and rollback, load compatible Controller and Agent images on every node. Set `PREVIOUS_TAG` to their common image tag. Leave the current CRDs installed.
+If either value is nonzero, run the following on the Linux Docker host after `make dev-up` and before the test. This changes only the disposable router’s network namespace and its defaults for new tunnels.
 
-Remove the lab after the run, including after a failure.
+export const reversePath = `ROUTER_NET=$(docker inspect -f '{{.NetworkSettings.SandboxKey}}' nektar-router)
+sudo nsenter --net="$ROUTER_NET" sysctl -w \\
+  net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0`;
 
-<Snippet code="make dev-down" />
+<Snippet code={reversePath} />
 
-Use the [AWS acceptance tests](../aws-acceptance/) to check how Transit Gateway selects and removes paths in AWS.
+Leave the host and gateway node settings unchanged. Removing the lab discards the router settings.

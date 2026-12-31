@@ -9,7 +9,7 @@ Start with [the gateway conditions](../monitor/#read-the-gateway-status). Keep t
 
 ## One or both sessions are down
 
-Each peer has two BGP sessions. One surviving session can keep an existing Service route. A new publication on that peer waits for both sessions. If both sessions fail, check the route on the other peers.
+Check the [session report](../monitor/#interpret-the-bgp-counts) for the affected node. If both sessions are down, confirm that other peers still advertise the Service route.
 
 Restore GRE connectivity and the Cilium BGP process. Check the addresses on the [tunnel](../tunnel/) against the two AWS neighbor addresses. Verify that both sessions return, the prefix appears in the client table and new client connections succeed.
 
@@ -17,27 +17,26 @@ Restore GRE connectivity and the Cilium BGP process. Check the addresses on the 
 
 When a node becomes unready, Nektar withdraws its publication. The Controller can also detect stale Agent observations on a Ready node. Check `status.unavailableNodes` and the lease’s `status.unavailableSince`.
 
-After 30 seconds of observed unavailability, `Fixed` placement can use a spare candidate. `All` uses the remaining eligible nodes. A verified path can continue to serve traffic while the gateway has too few nodes for a full placement.
+After 30 seconds of observed unavailability, `Fixed` placement can use a spare candidate. [`All`](../placement/#use-all-matching-nodes) still needs at least two matching nodes for a full placement. A verified path can continue to serve traffic while the gateway has too few nodes.
 
-The old peer, its attachment slot and its `/29` remain reserved until cleanup finishes. Add capacity or restore the node. A cordon prevents new assignments and leaves an existing gateway in service.
+Restore the node or add capacity to the pool. A managed node group can replace a failed instance. If you manage the instances yourself, provision the replacement.
+
+On a replacement, verify the [candidate and pool labels](../install/#label-the-nodes) and look for a Ready Agent on that node. Substitute the labels from your selectors.
+
+<Snippet code={`kubectl get nodes -L nektar.dvzr.io/gateway-candidate,network-pool
+kubectl -n nektar-system get pods -l app.kubernetes.io/name=nektar-agent -o wide`} />
+
+**Restoring traffic does not release the old reservation.** If the old machine is permanently lost, [retire each of its leases](#retire-a-permanently-lost-node), even if the new node has a different name and address. Each retained peer occupies an attachment slot and a `/29`. Reusing the old name or address can also block placement.
 
 ## Inspect the reservation
 
-List the reservations for the example gateway.
+Each assignment has its own reservation. For a shared node, check all gateways that use the node.
 
-export const reservations = `kubectl get nektaraddressleases -o json | jq '
-  .items[] | select(.spec.gatewayRef.namespace == "apps"
-    and .spec.gatewayRef.name == "private") |
-  {name: .metadata.name, uid: .metadata.uid,
-   node: .spec.nodeRef, network: .spec.insideCIDR,
-   peer: .status.connectPeerID, draining: .status.draining}'`;
-
-<Snippet code={reservations} />
+<Snippet code="kubectl get nektaraddressleases" />
 
 Select the lease named in the condition or the lease for the lost node. Set `LEASE` to its full name. Check the gateway UID, node UID, peer ID and inside network. Record the **lease UID** from the same object.
 
-<Snippet code={`LEASE=inside-replace-with-the-full-lease-name
-kubectl get nektaraddresslease "$LEASE" -o yaml
+<Snippet code={`kubectl get nektaraddresslease "$LEASE" -o yaml
 LEASE_UID=$(kubectl get nektaraddresslease "$LEASE" -o jsonpath='{.metadata.uid}')
 echo "$LEASE_UID"`} />
 
@@ -45,16 +44,16 @@ The two exceptions below use this UID. Choose the one that matches the incident.
 
 ## Permit a disruptive replacement
 
-Use this procedure only when `AssignmentsResolved` reports `DisruptionRequired` and you cannot add a spare. Verify which Services depend on the named lease. Schedule an interruption if any of them has no other path.
+Use this procedure only when `AssignmentsResolved` reports `DisruptionRequired`. Check that the [current transit gateway blocks](../maintenance/#change-transit-gateway-cidrs) include the peer’s outer address and that the transport covers the node’s Availability Zone. Restore coverage or add spare capacity if possible. Verify which Services depend on the named lease. Schedule an interruption if any of them has no other path.
 
-The following annotation permits Nektar to drain the current peer before a replacement is ready. It still checks route withdrawal and host cleanup.
+The following annotation permits Nektar to drain the current peer before a replacement is ready. The Controller still removes the advertisement and checks host cleanup.
 
 export const disrupt = `kubectl annotate nektaraddresslease "$LEASE" \\
   "nektar.dvzr.io/allow-disruption=$LEASE_UID"`;
 
 <Snippet code={disrupt} />
 
-A drain that has started runs to completion. Watch `status.draining` on the lease and the path counts on the gateway. [Verify the replacement](../verify/) from the client network.
+A drain that has started runs to completion. Watch `status.drainingSince` on the lease and the path counts on the gateway. [Verify the replacement](../verify/) from the client network.
 
 ## Retire a permanently lost node
 
@@ -63,7 +62,7 @@ Use this procedure only when the old machine cannot return to service. First ter
 Check the node name and UID against `spec.nodeRef` on the lease. The original Node object must be gone or its replacement must have a different UID.
 
 export const node = `NODE=$(kubectl get nektaraddresslease "$LEASE" -o jsonpath='{.spec.nodeRef.name}')
-kubectl get node "$NODE" -o custom-columns=NAME:.metadata.name,UID:.metadata.uid`;
+kubectl get node "$NODE" -o yaml`;
 
 <Snippet code={node} />
 
@@ -74,7 +73,7 @@ export const abandon = `kubectl annotate nektaraddresslease "$LEASE" \\
 
 <Snippet code={abandon} />
 
-The Controller still checks ownership and peer removal before it releases the network. Confirm that AWS has removed the old peer. Verify the replacement node, the route and the client response.
+This approval applies only to the named lease. Repeat the identity and loss checks for each other affected lease. Leave healthy gateways and their shared BGP configuration intact. The Controller still checks ownership and peer removal before it releases the network. Confirm that AWS has removed the old peer. Verify the replacement node, the route and the client response.
 
 ## Unconfirmed AWS resources
 

@@ -22,26 +22,12 @@ if (/Mac|iPhone|iPad/.test(navigator.userAgent))
 document.fonts.load("1em Nunito, Lilita");
 </script>
 
-<header
-  class:list={["mast", home ? "home" : "inner"]}
-  id="top"
-  x-data="siteNav"
-  x-init="$watch('open', (menu) => lockMenuScroll(menu === 'primary'))"
-  x-on:keydown.escape.window="if (open) { dismiss(); $refs.burger.focus() }"
-  x-on:resize.window="dismiss()"
-  x-on:click.window="if (open && !$refs.burger.contains($event.target)) dismiss()"
-  x-on:focusin.window="if (open && !$refs.burger.contains($event.target) && !$refs.primary.contains($event.target)) dismiss()"
->
+<header class:list={["mast", home ? "home" : "inner"]} id="top">
   <div class="wrap mast-inner">
     <a class="brand" aria-label="Nektar home" href={withBase("/", base)}>
       <img src={wordmark} width="1180" height="624" alt="Nektar">
     </a>
-    <nav
-      id="primary"
-      x-ref="primary"
-      aria-label="Main navigation"
-      x-on:auxclick="if ($event.button === 1) setTimeout(() => dismiss(), 0)"
-    >
+    <nav id="primary" aria-label="Main navigation">
       {site.navigation.map(({ label, path }) => {
         const url = withBase(path, base);
         const active =
@@ -72,11 +58,6 @@ document.fonts.load("1em Nunito, Lilita");
         class="menu"
         type="button"
         disabled
-        x-ref="burger"
-        x-bind:disabled="false"
-        x-bind:aria-expanded="open === 'primary'"
-        x-bind:aria-label="open ? 'Close menu' : 'Open menu'"
-        x-on:click="toggle('primary'); if (open && !$event.detail) $nextTick(() => $refs.primary.querySelector('a').focus())"
         aria-controls="primary"
         aria-expanded="false"
         aria-label="Open menu"

@@ -1,87 +1,52 @@
 ---
-title: Create a gateway
-description: Use one NektarGateway to publish Services that share a namespace, a set of client networks and a routing policy.
+title: Configure a gateway
+description: Connect a node pool to AWS Transit Gateway and select which Service addresses it can advertise.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
+import gateway from "../../../data/gateway.yaml?raw";
+import services from "../../../data/services.yaml?raw";
 
-This example creates `private` in the namespace `apps`. It uses two gateway nodes and publishes Services with the label `expose: nektar`. To use an existing namespace, substitute its name in all the commands and manifests.
+Use one cluster-scoped `NektarGateway` for Services that share a transit gateway, a node pool and a routing policy. Its selection can span namespaces. Each assigned node gets one Connect peer and a GRE tunnel.
 
-## Check the selection
+## Plan the gateway
 
-Create the namespace if it does not exist. Look for Services that already have the publication label.
+Choose these settings before you apply the manifest. Changing any of them requires a [replacement gateway](../maintenance/#replace-a-gateway).
 
-<Snippet code={`kubectl create namespace apps
-kubectl -n apps get services -l expose=nektar
-kubectl get nodes -l nektar.dvzr.io/gateway-candidate=true -o wide`} />
-
-Any matching LoadBalancer Service can become reachable as soon as the paths are ready. To establish BGP first and choose a selector later, omit the entire `services` field.
+- **AWS connection.** Supply the transit gateway ID and its [VPC attachment](../aws/#check-the-transport). Nektar creates Connect attachments on that transport. Set `insidePool` only if you need to restrict [inside addresses](../routing/#inside-addresses).
+- **Route tables.** Set `association` to the reply table and `propagation` to the request tables. Omit the entire `routeTables` object to [keep the AWS defaults](../routing/#keep-the-aws-defaults).
+- **Return networks.** Set `returnCIDRs` to the source prefixes that must use this tunnel. These routes also affect [other traffic from the node](../routing/#return-networks).
+- **BGP.** Set `localASN` to a different ASN from the one on the transit gateway. All nodes for this gateway use the same local ASN.
 
 ## Define the gateway
 
-Save the manifest as `gateway.yaml`. Use the AWS IDs and client prefix from [Prepare AWS](../aws/). Choose a local ASN different from the transit gateway ASN. You need a [replacement gateway](../maintenance/#replace-a-gateway) to change the AWS settings, ASN or return networks later.
+You can edit `placement` and `services` in place. This manifest uses [All](../placement/#use-all-matching-nodes) to include every matching node. To cap the number of peers, use [Fixed](../placement/#how-fixed-selects-nodes) and set `replicas`. Omit `services` to establish BGP sessions before you publish addresses.
 
-export const gateway = `apiVersion: nektar.dvzr.io/v1alpha1
-kind: NektarGateway
-metadata:
-  name: private
-  namespace: apps
-spec:
-  aws:
-    transitGatewayID: tgw-0123456789abcdef0
-    transportAttachmentID: tgw-attach-0123456789abcdef0
-    routeTables:
-      association: tgw-rtb-00000000000000002
-      propagation:
-        - tgw-rtb-00000000000000003
-  bgp:
-    localASN: 65010
-  placement:
-    mode: Fixed
-    replicas: 2
-    nodeSelector:
-      matchLabels:
-        nektar.dvzr.io/gateway-candidate: "true"
-  services:
-    selector:
-      matchLabels:
-        expose: nektar
-  returnCIDRs:
-    - 10.20.0.0/16`;
+If you completed the Quick start, [add a publication rule](../services/#set-the-publication-rule) to your existing gateway. For a new gateway, save this manifest as `gateway.yaml` and replace the AWS IDs, ASN, prefixes, namespace and selectors.
 
-<Snippet label="YAML" code={gateway} />
+export const publication = gateway + services.trimEnd().replace(/^/gm, "  ");
 
-- `transportAttachmentID` identifies the existing **node VPC attachment**. The Controller creates the Connect attachment and its peers.
-- `association` selects the table for replies. `propagation` lists the tables that receive the Service routes.
-- `returnCIDRs` lists the client networks that the Agent routes through each tunnel. Keep the node and Pod networks outside these prefixes.
-- `placement` selects two nodes from the Agent pool. `services` selects Services in `apps`.
+<Snippet label="YAML" code={publication} />
 
-The Controller allocates the inside networks automatically. See [Routing](../routing/) to choose a dedicated pool or use the AWS default tables.
+A Service must match the namespace list, its metadata labels and an address kind. Add namespace names to the list to let more teams use the same connection. Include `LoadBalancerIP` to publish [ingress addresses](../services/#use-a-separate-ingress-ip). See the [API reference](../gateway-api/) for field types and limits.
 
 ## Apply the file
 
-First check the manifest against the installed CRD. The dry run checks Kubernetes validation rules. It cannot verify AWS IDs, ASNs or quotas.
+Review the nodes and Services that already match. Applying the manifest can publish those Services immediately. Check the [publication permissions](../access/) in each selected namespace.
 
-<Snippet code="kubectl apply --dry-run=server -f gateway.yaml" />
+<Snippet code={`kubectl get nodes -l nektar.dvzr.io/gateway-candidate=true
+kubectl get services -A -l nektar.dvzr.io/publish=true
+kubectl apply --dry-run=server -f gateway.yaml`} />
 
-Apply the manifest to start AWS provisioning. AWS bills for the Connect attachments that Nektar creates.
+The server checks the manifest against the CRD. Check [AWS resources and quotas](../placement/#plan-spare-capacity) separately. Applying a new gateway starts billable AWS provisioning.
 
 <Snippet code={`kubectl apply -f gateway.yaml
-kubectl -n apps get nektargateway private --watch`} />
+kubectl get -f gateway.yaml -o yaml`} />
 
-Expect `DESIRED`, `ASSIGNED` and `OBSERVED` to reach `2`. Press Ctrl+C to stop the watch. AWS can take several minutes to make a peer available. Check the current conditions while you wait.
+Compare `status.assigned` and `status.observed` with `status.desired`. Check the neighbors for each node in `status.bgp`. [Publish a Service](../services/) and [verify connectivity](../verify/) from the intended network.
 
-export const observations = `kubectl -n apps get nektargateway private -o json | jq '
-  .status | {attachments, bgp, conditions}'
-kubectl get nektartunnels -o wide`;
+## Add another gateway
 
-<Snippet code={observations} />
+Use a distinct resource name for each connection. To [share nodes](../placement/#share-gateway-nodes) across transit gateways, prepare each VPC transport and [extend the Controller role](../aws/#extend-the-role-to-another-gateway). Keep the return networks separate.
 
-## Read the result
-
-- `AssignmentsResolved=True` with `PeersMatched` means the Controller assigned the requested peers.
-- `HostsObserved=True` with `TunnelsObserved` means the Agents confirmed the links and return routes.
-- Each entry in `status.bgp` should list two established neighbors. Four sessions on two nodes give the Service two possible paths.
-- `ServiceCoverage=False` with `NoServices` is expected before you select a Service.
-
-If a condition stays unchanged, use its reason in [Troubleshooting](../troubleshooting/). When the paths are ready, [publish a Service](../services/).
+Use different publication labels when teams need to control access independently. A Service can match several gateways. Each gateway advertises its own routes and can [withdraw them independently](../services/#withdraw-the-address).

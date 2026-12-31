@@ -4,16 +4,6 @@
 @import "./panels.css";
 @import "./masthead.css";
 
-@theme static {
-  --container-content: 76rem;
-  --container-narrow: 50rem;
-  --text-display: clamp(2.25rem, 4vw, 3.5rem);
-  --text-heading: clamp(1.75rem, 3vw, 2.5rem);
-  --text-title: 1.25rem;
-  --text-body-lg: 1.0625rem;
-  --ease-brand: cubic-bezier(0.2, 0, 0, 1);
-}
-
 :root {
   color-scheme: light;
   /* Brand and interface colors */
@@ -113,42 +103,9 @@
   color: var(--ink);
   background: var(--paper);
 
-  /* Map the site palette to the shared layout and component tokens. */
-  --radius: var(--radius-control);
-  --font-heading-family: Lilita, sans-serif;
-  --font-body-family: Nunito, sans-serif;
-  --background: var(--paper);
-  --foreground: var(--ink);
-  --card: var(--background);
-  --card-foreground: var(--foreground);
-  --popover: var(--background);
-  --popover-foreground: var(--foreground);
-  --primary: var(--sea);
-  --primary-hover: var(--deep);
-  --primary-foreground: var(--cream);
-  --secondary: var(--direction-track);
-  --secondary-foreground: var(--foreground);
-  --muted: var(--shortcut);
-  --muted-foreground: var(--panel-detail);
-  --accent: var(--honey);
-  --accent-foreground: var(--ink);
-  --destructive: #a32632;
-  --destructive-foreground: var(--cream);
-  --border: var(--panel-rule);
-  --input: var(--text-link);
-  --ring: var(--ink);
   --scrollbar-thumb: var(--scroll-thumb);
   --scrollbar-track: var(--paper);
   --scrollbar-thumb-hover: var(--deep);
   --scrollbar-fallback-size: 12px;
-  --surface-inverse: var(--deep);
-  --foreground-inverse: var(--cream);
-  --elevation-menu: var(--lift);
-  --duration-fast: 160ms;
-  --duration-nav: 200ms;
-  --duration-reveal: 300ms;
-  --control-height: 46px;
-  --page-gutter: var(--gutter);
-  --space-section: 4rem;
   scroll-padding-top: 0;
 }

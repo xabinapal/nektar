@@ -1,75 +1,72 @@
 ---
-title: Monitor a gateway
+title: Observability
 description: Use gateway conditions to find a change, tunnel status to check a node and Controller metrics to track recovery.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
 
-Start with a request from a client network. It checks the route to the Service and the return path. A Pod can be `Running` before it is `Ready`. The Nektar readiness probe checks the Kubernetes cache. It cannot confirm delivery to a client.
+Nektar readiness checks the Kubernetes cache. To monitor forwarding, check a published address from its client network. Use gateway conditions to identify the affected Service and the node to inspect.
 
 ## Read the gateway status
 
-export const status = `kubectl get nektargateways -A
-kubectl -n apps get nektargateway private -o json | jq '
-  {current: (.metadata.generation == .status.observedGeneration),
-   conditions: [.status.conditions[]? | {type, status, reason, message}],
-   services: .status.services,
-   unavailable: .status.unavailableNodes}'`;
+Set `GATEWAY` to the gateway name.
 
-<Snippet code={status} />
+<Snippet code={`kubectl get nektargateways
+kubectl get nektargateway "$GATEWAY" -o yaml`} />
 
-First check `current`. If it is false, the status describes an earlier specification. Read the conditions in this order.
+Compare `status.observedGeneration` with `metadata.generation`. If they differ, the status describes an earlier specification. Read the conditions in this order.
 
 1. `AssignmentsResolved` reports progress on node and peer assignments.
 2. `HostsObserved` reports the Agent observations for the desired nodes.
 3. When assignments are resolved, `ServiceCoverage` reports whether every selected Service has at least two configured paths. During reconciliation the condition can be `Unknown`.
 
-A gateway can have two healthy tunnels and a Service with one path. For example, a `Local` Service can have its only ready Pod on one gateway. Check each `status.services` entry before you move a Pod or node.
+Find the Service by namespace, name and address kind in `status.services`. Compare `eligible` with `configuredPaths`. A healthy tunnel can have no route for a [`Local` Service](../services/#choose-a-traffic-policy) if the node has no local endpoint.
 
 ## Check the observations
 
-export const observations = `kubectl get nektartunnels -o json | jq '
-  .items[] | {node: .spec.nodeRef.name, device: .status.interface,
-    time: .status.lastChecked, routes: .status.routes,
-    checks: [.status.conditions[]? | {type, status, reason}]}'
-kubectl -n apps get nektargateway private -o json | jq .status.bgp`;
+Set `TUNNEL` to the name of the assignment you want to inspect.
 
-<Snippet code={observations} />
+<Snippet code={`kubectl get nektartunnels
+kubectl get nektartunnel "$TUNNEL" -o yaml`} />
 
-The Agent refreshes `lastChecked` about every 30 seconds. The Controller treats an observation as stale if it is more than 90 seconds old or more than 30 seconds ahead of its clock. Check the node clocks and the Agent’s access to the Kubernetes API.
+Match the gateway and node UIDs. Compare the [assignment and observed generations](../tunnel/#host-observations) with the current specification. The Agent refreshes `lastChecked` about every 30 seconds. The Controller treats an observation as stale if it is more than 90 seconds old or more than 30 seconds ahead of its clock. Check the node clocks and the Agent’s access to the Kubernetes API.
 
 ## Interpret the BGP counts
 
-Compare `status.bgp` on the gateway with the neighbor addresses on each [tunnel](../tunnel/).
+Read `status.bgp` for each assigned node. Compare `established` with `spec.gre.remoteAddresses` on its [tunnel](../tunnel/). `sessionSource` identifies the report that the Controller used.
 
-- `established` lists the neighbors with a working session. Expect two per peer in normal operation.
-- `expectedIPv4` counts the distinct Service IPv4 addresses eligible on this node. Two neighbors for one address still give a count of one.
-- `routesMatched` is true when at least one session is up and every established neighbor reports the expected count. It can be true with one neighbor down.
+- `CiliumStatus` means Cilium reported both neighbor states in `CiliumBGPNodeConfig`. This is the usual source.
+- `CiliumMetrics` means the Controller read both session states from the Cilium agent. It can check metrics when status is incomplete, before a new or changed publication or during a handoff.
+- `TransitGateway` means neither Cilium source supplied a complete report. AWS reported both neighbors for the Connect peer.
 
-Cilium’s Kubernetes status can report zero routes while its live counters show the expected count. If `routesMatched` is false, compare the [live counters](../troubleshooting/#check-the-live-route-counts) with `expectedIPv4`. A count alone cannot identify a prefix. [Check the route table and send a client request](../verify/#3-check-both-route-tables) before you change the gateway.
+Nektar first checks the BGP instance and peer configuration on the node. It uses a complete session report from one source at a time. When it checks metrics, a complete metrics report takes precedence.
+
+- **Both established.** The node can advertise new or changed Service addresses.
+- **One established.** An existing advertisement can stay if the Service UID, addresses and traffic policy are unchanged and the Service is still eligible.
+- **Source present, no established neighbors.** Both sessions are down. The Controller withdraws the advertisement on that peer.
+- **No source.** Session state is unknown. The Controller can keep unchanged, eligible advertisements. New advertisements wait. The peer does not count as a configured path.
+
+`expectedIPv4` counts distinct eligible Service addresses on the node. It is independent of the number of sessions. Compare it with [live counters](../troubleshooting/#check-the-live-route-counts) during a handoff. To check a specific prefix, [inspect the AWS route](../verify/#check-the-route-tables).
 
 ## Read Controller metrics
 
-The Controller that holds the leader lease records the gateway metrics. List the Controller Pods for the [example installation](../install/).
+Only the Controller leader records gateway metrics. Match the hostname before `_` in `HOLDER` to the Controller Pod’s `NODE`.
 
-<Snippet code="kubectl -n nektar-system get pods -l app.kubernetes.io/name=nektar-controller" />
-
-Replace `POD_NAME` with the name of a running Controller Pod. Start the port forward and leave it running.
+<Snippet code={`kubectl -n nektar-system get lease controller.nektar.dvzr.io
+kubectl -n nektar-system get pods -l app.kubernetes.io/name=nektar-controller -o wide`} />
 
 <Snippet code="kubectl -n nektar-system port-forward pod/POD_NAME 18080:8080" />
 
-In another terminal, check the leader and gateway metrics.
-
 <Snippet code="curl -fsS http://127.0.0.1:18080/metrics | grep -E '^(leader_election_master_status|nektar_)'" />
 
-The leader reports `leader_election_master_status{name="controller.nektar.dvzr.io"} 1`. If this line is missing or the value is `0`, press Ctrl+C in the first terminal and try another Pod.
+Confirm that `leader_election_master_status{name="controller.nektar.dvzr.io"}` is `1`.
 
 - `nektar_gateway_min_configured_paths` gives the lowest path count among selected Services. It is absent when assignments are unresolved or no Service matches.
 - `nektar_gateway_blocked` is `1` when assignments are unresolved for a reason other than normal provisioning (`Progressing`). Use the condition reason to find the cause.
 - `nektar_ec2_operations_total` counts SDK operations by `operation`. Internal SDK retries do not each add a new operation.
 - `nektar_assignment_recovery_seconds` is a histogram of time from unresolved to resolved assignments. It measures the Controller’s observation of recovery.
 
-For the two-node example, expect `nektar_gateway_blocked` to be `0` and `nektar_gateway_min_configured_paths` to be `2`. Both metrics have `namespace` and `gateway` labels. Press Ctrl+C in the first terminal to stop the port forward.
+For gateways that should publish Services, alert when the minimum path count falls below your target **or the series disappears**. Also alert if `nektar_gateway_blocked` stays at `1`. Check `AssignmentsResolved` and `status.services`, then [verify forwarding](../verify/) from the affected networks.
 
 ## Find the logs
 

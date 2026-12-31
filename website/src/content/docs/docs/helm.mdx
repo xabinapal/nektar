@@ -1,67 +1,52 @@
 ---
 title: Helm values
-description: The chart installs the Controller, the Agent, their Kubernetes permissions and the Nektar API. Use a values file to set the options for this cluster.
+description: Defaults and supported values for the Nektar Controller, Agent and container images.
 ---
 
 import Snippet from "../../../components/site/Snippet.astro";
 
-To inspect the latest chart defaults, run this command.
-
-<Snippet code="helm show values oci://ghcr.io/dvzrio/charts/nektar" />
-
-For a chart you have already [downloaded](../install/#download-the-chart), use `helm show values "$CHART"`. An installed release can have different values. See [Inspect an installation](#inspect-an-installation).
+The chart configures the Controller and Agent for the cluster. Each [NektarGateway](../gateway/) selects its own nodes, routes and Services.
 
 ## Controller
 
-- `controller.replicas` sets the number of Controller Pods. The default is `2`. The minimum is `1`.
-- `controller.serviceAccount.annotations` sets string annotations for [workload identity](../permissions/). The default is an empty map.
-- `controller.env` adds Kubernetes environment variables. Set `AWS_REGION` here. The default is an empty list.
-- `controller.image.repository` defaults to `ghcr.io/dvzrio/nektar-controller`.
-- `controller.image.tag` overrides the application version. The default is an empty string.
+- **`controller.ciliumNamespace`** (string, default `kube-system`). Use the namespace that contains `cilium-config`. Supply a DNS label of 1–63 lowercase letters, digits or hyphens, with a letter or digit at both ends. The chart grants the Controller read access to that ConfigMap.
+- **`controller.replicas`** (integer, minimum `1`, default `2`). One replica leads reconciliation. This count is independent of gateway placement. Each replica needs a separate node with TCP `9082` and `127.0.0.1:8080` free. With multiple replicas the chart creates a PodDisruptionBudget with `minAvailable: 1`.
+- **`controller.serviceAccount.annotations`** (map of strings, default `{}`). Supply annotations for your [workload identity](../aws/#create-the-controller-iam-role). The service account name is `<release>-controller`.
+- **`controller.env`** (list of Kubernetes `EnvVar` objects, default `[]`). Each entry needs a `name`. Use `value` for a string or `valueFrom` for a reference. The chart sets `CILIUM_NAMESPACE` and `AGENT_NODE_SELECTOR` and rejects overrides of those names.
 
-One replica holds the leader lease. Each replica needs its own node for host TCP `9082`. The Controller also binds `127.0.0.1:8080` on that node for metrics. With multiple replicas, the chart sets `minAvailable: 1` in a PodDisruptionBudget.
-
-The chart sets `AGENT_NODE_SELECTOR` from `agent.nodeSelector`. Set the selector in one place. Leave this environment variable to the chart.
+See the [Controller values for EKS](../install/#configure-the-controller) to set the Region and IAM role.
 
 ## Agent
 
-- `agent.nodeSelector` requires at least one node label. All labels must match. The default selects `nektar.dvzr.io/gateway-candidate=true`.
-- `agent.tolerations` adds Kubernetes tolerations for the Agent DaemonSet. The default is an empty list.
-- `agent.image.repository` defaults to `ghcr.io/dvzrio/nektar-agent`.
-- `agent.image.tag` overrides the application version. The default is an empty string.
+- **`agent.nodeSelector`** (nonempty map of strings, default `nektar.dvzr.io/gateway-candidate: "true"`). All labels must match. This selector limits the nodes available to [each gateway](../placement/). To replace the default label, set its value to `null` and supply another label.
+- **`agent.tolerations`** (list of Kubernetes `Toleration` objects, default `[]`). Add tolerations for taints on eligible nodes.
+- **`agent.observeTCX`** (boolean, default `false`). Set to `true` to inspect Cilium TCX pins. This adds a read-only mount of `/sys/fs/bpf/cilium/devices` at `/run/cilium-devices`. The host directory must exist on every selected node or the Agent Pod cannot start.
 
-Each Agent needs host TCP `9081`. The chart sets `NODE_NAME` from the Pod’s assigned node. The Controller intersects the Agent selector with each [gateway selector](../placement/).
+Each Agent needs TCP `9081`. The chart sets `NODE_NAME` from the assigned node. See [Host observations](../tunnel/#host-observations) for the status fields.
 
 ## Dedicated nodes
 
-The following example permits the Agent to run on nodes with the taint `dedicated=network:NoSchedule`. The label still controls which nodes receive the Agent. A toleration alone does not select a node.
+Keep `nektar.dvzr.io/gateway-candidate=true` on Agent nodes. Use a separate label such as `network-pool=private` in the [gateway selector](../placement/#use-dedicated-nodes). This keeps the Agent available to remove old tunnels when you move a gateway.
 
-export const tolerations = `agent:
-  nodeSelector:
-    nektar.dvzr.io/gateway-candidate: "true"
+For nodes tainted with `dedicated=network:NoSchedule`, add this toleration.
+
+export const dedicated = `agent:
   tolerations:
     - key: dedicated
       operator: Equal
       value: network
       effect: NoSchedule`;
 
-<Snippet label="YAML" code={tolerations} />
+<Snippet label="YAML" code={dedicated} />
 
-Ensure that Cilium also runs on these nodes. Keep schedulable nodes available for the Controller.
+Check that Cilium runs on these nodes. Keep schedulable nodes available for the Controller.
 
 ## Images
 
-`imagePullPolicy` applies to both workloads. The default is `IfNotPresent`. The other options are `Always` and `Never`. Use `Never` only when all required images are already on the nodes.
+- **`controller.image.repository`** (nonempty string, default `ghcr.io/dvzrio/nektar-controller`). Set this to the Controller repository in your registry.
+- **`controller.image.tag`** (string, default `""`). An empty tag uses the chart’s `appVersion`.
+- **`agent.image.repository`** (nonempty string, default `ghcr.io/dvzrio/nektar-agent`). Set this to the Agent repository in your registry.
+- **`agent.image.tag`** (string, default `""`). An empty tag uses the same `appVersion`.
+- **`imagePullPolicy`** (string, default `IfNotPresent`). Accepts `Always`, `IfNotPresent` or `Never`. Applies to both workloads.
 
-When you use an internal registry, change both repository names. Keep the two image tags on the same application version. Empty tags use the application version in the chart even if the chart has a different version.
-
-## Inspect an installation
-
-export const inspect = `helm -n nektar-system list
-helm -n nektar-system get values nektar --all
-kubectl -n nektar-system get deployment/nektar-controller daemonset/nektar-agent \\
-  -o 'custom-columns=WORKLOAD:.metadata.name,IMAGE:.spec.template.spec.containers[*].image'`;
-
-<Snippet code={inspect} />
-
-The release name supplies the prefix for both workload names and service accounts. If you use another name, update your IAM trust policy and your kubectl commands.
+The chart version and application version can differ. Keep both image tags on the same application release. To use a mirror with the chart’s default tags, override only the repositories.
