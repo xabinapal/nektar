@@ -13,6 +13,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	discovery "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/flowcontrol"
@@ -240,7 +241,9 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			delay = 2 * time.Second
 		}
 	}
-	if !reflect.DeepEqual(g.Status, before) {
+	// The API omits empty neighbor lists. SessionSource distinguishes
+	// a missing observation from a confirmed loss of both sessions.
+	if !equality.Semantic.DeepEqual(g.Status, before) {
 		if err := r.Status().Update(ctx, &g); err != nil {
 			return ctrl.Result{}, err
 		}

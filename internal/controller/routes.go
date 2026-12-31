@@ -32,7 +32,15 @@ func (r *reconciler) confirmRoutes(ctx context.Context, l *api.NektarAddressLeas
 	if address != l.Spec.ApplianceOuterAddress && expected != 0 {
 		return cilium.ErrObservation
 	}
-	return cilium.ConfirmRoutes(ctx, address, l, t.Spec, expected)
+	settings, err := r.bgp.Settings(ctx, r.ciliumNamespace)
+	if err != nil {
+		return err
+	}
+	live := settings.Metrics(ctx, address, l, t.Spec)
+	if !slices.Equal(live.Advertised, []int32{expected, expected}) {
+		return cilium.ErrObservation
+	}
+	return nil
 }
 
 // Require both sessions and live route counts on the selected peers before

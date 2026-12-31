@@ -229,26 +229,27 @@ func (r Client) CanAdd(ctx context.Context, n *corev1.Node, snapshot *Selectors)
 	if err != nil {
 		return err
 	}
-	if !m.canJoin() {
+	if !m.canJoin() || m.config.GetUID() != "" && !m.selects(n.Labels[corev1.LabelHostname]) {
 		return ErrConflict
-	}
-	if m.config.GetUID() != "" {
-		selector, _, _ := unstructured.NestedMap(m.config.Object, "spec", "nodeSelector")
-		if !reflect.DeepEqual(selector, nodeSelector(n.Labels[corev1.LabelHostname])) {
-			return ErrConflict
-		}
 	}
 	_, err = r.nodeBGP(ctx, n.Name, m.config)
 	return err
 }
 
-func (r Client) checkSelectors(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, snapshot *Selectors) error {
+func (r Client) checkedMembers(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, snapshot *Selectors) (*membership, error) {
 	if n.Name != l.Spec.NodeRef.Name || n.UID != l.Spec.NodeRef.UID {
-		return ErrConflict
+		return nil, ErrConflict
 	}
 	if err := r.checkNode(ctx, n, snapshot); err != nil {
-		return err
+		return nil, err
 	}
+	if err := r.checkAdvertisements(ctx, l); err != nil {
+		return nil, err
+	}
+	return r.members(ctx, l.Spec.NodeRef)
+}
+
+func (r Client) checkAdvertisements(ctx context.Context, l *api.NektarAddressLease) error {
 	var ads unstructured.UnstructuredList
 	ads.SetGroupVersionKind(schema.GroupVersionKind{Group: "cilium.io", Version: "v2", Kind: advertisement + "List"})
 	if err := r.Reader.List(ctx, &ads, client.MatchingLabels{leaseLabel: string(l.UID)}); err != nil {
@@ -285,41 +286,40 @@ func (r Client) nodeBGP(ctx context.Context, node string, owner *unstructured.Un
 	return u, nil
 }
 
-func (r Client) Configure(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, selectors *Selectors, expected int32) (api.BGPStatus, error) {
-	if err := r.checkSelectors(ctx, n, l, selectors); err != nil {
-		return api.BGPStatus{}, err
-	}
-	m, err := r.members(ctx, l.Spec.NodeRef)
+func (r Client) Configure(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, selectors *Selectors) ([]string, error) {
+	m, err := r.checkedMembers(ctx, n, l, selectors)
 	if err != nil {
-		return api.BGPStatus{}, err
+		return nil, err
 	}
 	if err := r.ensureConfig(ctx, l, peerConfig, peerSpec(l, t.Status.Interface)); err != nil {
-		return api.BGPStatus{}, err
+		return nil, err
 	}
 	if err := r.change(ctx, m, l, n.Labels[corev1.LabelHostname], instanceSpec(l, t)); err != nil {
-		return api.BGPStatus{}, err
+		return nil, err
 	}
-	return r.observed(ctx, m.config, l, t, expected)
+	return r.observed(ctx, m.config, l, t)
 }
 
-func (r Client) observed(ctx context.Context, cfg *unstructured.Unstructured, l *api.NektarAddressLease, t *api.NektarTunnel, expected int32) (api.BGPStatus, error) {
+func (r Client) observed(ctx context.Context, cfg *unstructured.Unstructured, l *api.NektarAddressLease, t *api.NektarTunnel) ([]string, error) {
 	if !effective(cfg, l, t) {
-		return api.BGPStatus{}, ErrConflict
+		return nil, ErrConflict
 	}
 	u, err := r.nodeBGP(ctx, l.Spec.NodeRef.Name, cfg)
 	if err != nil {
-		return api.BGPStatus{}, err
+		return nil, err
 	}
-	if u != nil {
+	// A new member can lag its siblings. No external observation can
+	// substitute for the effective per-node configuration.
+	if u == nil {
+		return nil, ErrPending
+	}
+	if !effective(u, l, t) {
 		if _, present := instance(u, "spec", bgpName(l)); !present {
-			// A new member can lag its siblings. Ignore stale status until
-			// Cilium projects the requested instance.
-			u = nil
-		} else if !effective(u, l, t) {
-			return api.BGPStatus{}, ErrConflict
+			return nil, ErrPending
 		}
+		return nil, ErrConflict
 	}
-	return observe(u, l, t, expected), nil
+	return observe(u, l, t), nil
 }
 
 func (r Client) Remove(ctx context.Context, l *api.NektarAddressLease, lost bool) error {
@@ -345,27 +345,26 @@ func (r Client) Remove(ctx context.Context, l *api.NektarAddressLease, lost bool
 	return r.deleteConfig(ctx, l, peerConfig)
 }
 
-// HasSession checks the existing member before retaining any grant during
-// incomplete discovery or a cloud outage. It does not repair configuration.
-func (r Client) HasSession(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, selectors *Selectors) (bool, error) {
-	if err := r.checkSelectors(ctx, n, l, selectors); err != nil {
-		return false, err
-	}
-	m, err := r.members(ctx, l.Spec.NodeRef)
+// Inspect reads sessions for an existing member without repairing its configuration.
+func (r Client) Inspect(ctx context.Context, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, selectors *Selectors) ([]string, error) {
+	m, err := r.checkedMembers(ctx, n, l, selectors)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	spec, _, _ := unstructured.NestedMap(m.config.Object, "spec")
-	if !reflect.DeepEqual(spec["nodeSelector"], nodeSelector(n.Labels[corev1.LabelHostname])) {
-		return false, ErrConflict
+	if !m.selects(n.Labels[corev1.LabelHostname]) {
+		return nil, ErrConflict
 	}
 	peer, err := r.ownedConfig(ctx, l, peerConfig)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if peer == nil || peer.GetDeletionTimestamp() != nil || !reflect.DeepEqual(peer.Object["spec"], peerSpec(l, t.Status.Interface)) {
-		return false, ErrConflict
+		return nil, ErrConflict
 	}
-	status, err := r.observed(ctx, m.config, l, t, 0)
-	return len(status.Established) > 0, err
+	up, err := r.observed(ctx, m.config, l, t)
+	// An existing member must already have a matching node configuration.
+	if errors.Is(err, ErrPending) {
+		return nil, ErrConflict
+	}
+	return up, err
 }

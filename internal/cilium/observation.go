@@ -2,8 +2,9 @@ package cilium
 
 import (
 	"context"
-	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -21,7 +22,7 @@ import (
 // Cilium refreshes these counters from its BGP speaker on each scrape.
 // Its Kubernetes status can still show zero while a VIP is advertised.
 var metricsClient = http.Client{
-	Timeout:       5 * time.Second,
+	Timeout:       time.Second,
 	Transport:     &http.Transport{},
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
@@ -54,155 +55,152 @@ func instance(u *unstructured.Unstructured, section, name string, neighbors ...s
 	return found, found != nil
 }
 
-// Check the effective configuration, including node overrides, separately
-// from the last session state. Peer order is not significant.
-func effective(u *unstructured.Unstructured, l *api.NektarAddressLease, t *api.NektarTunnel) bool {
-	actual, _ := instance(u, "spec", bgpName(l), t.Spec.GRE.RemoteAddresses...)
-	if actual["localASN"] != int64(t.Spec.BGP.LocalASN) || actual["localPort"] != nil {
-		return false
+// Both spec and status identify a peer by name, address and ASN. Return
+// the peers in tunnel order, independent of Cilium's list order.
+func matchingPeers(member object, spec api.TunnelSpec) []object {
+	peers, _ := member["peers"].([]any)
+	if member["localASN"] != int64(spec.BGP.LocalASN) || len(peers) != 2 || len(spec.GRE.RemoteAddresses) != 2 {
+		return nil
 	}
-	peers, _ := actual["peers"].([]any)
-	if len(peers) != 2 {
-		return false
-	}
-	for _, expected := range instanceSpec(l, t)["peers"].([]any) {
-		want := expected.(object)
-		if !slices.ContainsFunc(peers, func(raw any) bool {
+	matched := make([]object, 2)
+	for i, ip := range spec.GRE.RemoteAddresses {
+		name := peerName(i)
+		idx := slices.IndexFunc(peers, func(raw any) bool {
 			p, _ := raw.(object)
-			ref, _ := p["peerConfigRef"].(object)
-			return p["name"] == want["name"] && p["peerAddress"] == want["peerAddress"] && p["peerASN"] == want["peerASN"] &&
-				ref["name"] == bgpName(l) && (p["localAddress"] == nil || p["localAddress"] == t.Spec.GRE.LocalAddress)
-		}) {
+			return p["name"] == name && p["peerAddress"] == ip && p["peerASN"] == int64(spec.BGP.RemoteASN)
+		})
+		if idx < 0 {
+			return nil
+		}
+		matched[i] = peers[idx].(object)
+	}
+	return matched
+}
+
+// Check node overrides separately from the last session state.
+func effective(u *unstructured.Unstructured, l *api.NektarAddressLease, t *api.NektarTunnel) bool {
+	member, _ := instance(u, "spec", bgpName(l), t.Spec.GRE.RemoteAddresses...)
+	peers := matchingPeers(member, t.Spec)
+	if peers == nil || member["localPort"] != nil {
+		return false
+	}
+	for _, p := range peers {
+		ref, _ := p["peerConfigRef"].(object)
+		if ref["name"] != bgpName(l) || p["localAddress"] != nil && p["localAddress"] != t.Spec.GRE.LocalAddress {
 			return false
 		}
 	}
 	return true
 }
 
-// Cilium reports per-neighbor counts, not the list of prefixes. Never infer
-// two paths from the two neighbors on the same Connect peer.
-func observe(u *unstructured.Unstructured, l *api.NektarAddressLease, t *api.NektarTunnel, expected int32) api.BGPStatus {
-	result := api.BGPStatus{Node: l.Spec.NodeRef.Name, ExpectedIPv4: expected}
-	if u == nil {
-		return result
-	}
+// A nil slice means no usable report. An empty slice means both sessions
+// are down. CRD route counts can lag a change of advertised prefixes.
+func observe(u *unstructured.Unstructured, l *api.NektarAddressLease, t *api.NektarTunnel) []string {
 	member, _ := instance(u, "status", bgpName(l), t.Spec.GRE.RemoteAddresses...)
-	if member["localASN"] != int64(t.Spec.BGP.LocalASN) {
-		return result
+	peers := matchingPeers(member, t.Spec)
+	if peers == nil {
+		return nil
 	}
-	peers, _ := member["peers"].([]any)
-	if len(peers) > 2 {
-		return result
-	}
-	matched := 0
-	for i, ip := range t.Spec.GRE.RemoteAddresses {
-		seen := false
-		for _, item := range peers {
-			p, _ := item.(object)
-			if p["name"] != fmt.Sprintf("a%d", i+1) {
-				continue
-			}
-			if seen {
-				return api.BGPStatus{Node: l.Spec.NodeRef.Name, ExpectedIPv4: expected}
-			}
-			seen = true
-			if p["peerAddress"] != ip || p["peerASN"] != int64(t.Spec.BGP.RemoteASN) || p["peeringState"] != "established" {
-				continue
-			}
-			result.Established = append(result.Established, ip)
-			counts, _, _ := unstructured.NestedSlice(p, "routeCount")
-			for _, item := range counts {
-				c, _ := item.(object)
-				if c["afi"] == "ipv4" && c["safi"] == "unicast" && c["advertised"] == int64(expected) {
-					matched++
-					break
-				}
-			}
+	up := make([]string, 0, 2)
+	for i, p := range peers {
+		switch p["peeringState"] {
+		case "established":
+			up = append(up, t.Spec.GRE.RemoteAddresses[i])
+		case "idle", "connect", "active", "open_sent", "open_confirm":
+			continue
+		default:
+			return nil
 		}
 	}
-	result.RoutesMatched = matched > 0 && matched == len(result.Established)
-	return result
+	return up
 }
 
-// LiveSessions and ConfirmRoutes each use a single scrape for both neighbors.
-func LiveSessions(ctx context.Context, address string, l *api.NektarAddressLease, spec api.TunnelSpec) ([]string, error) {
-	return scrape(ctx, address, l, spec, nil)
+// Metrics captures both neighbors in a single speaker read. Each family
+// can be disabled or absent independently.
+type Metrics struct {
+	Established []string
+	Advertised  []int32
 }
 
-func ConfirmRoutes(ctx context.Context, address string, l *api.NektarAddressLease, spec api.TunnelSpec, expected int32) error {
-	_, err := scrape(ctx, address, l, spec, &expected)
-	return err
-}
-
-func scrape(ctx context.Context, address string, l *api.NektarAddressLease, spec api.TunnelSpec, routes *int32) ([]string, error) {
+// Only use the declared port on the verified node. Never follow a host
+// from the ConfigMap or a redirect from the metrics endpoint.
+func (s Settings) Metrics(ctx context.Context, address string, l *api.NektarAddressLease, spec api.TunnelSpec) Metrics {
+	host, port, err := net.SplitHostPort(s["prometheus-serve-addr"])
+	if err != nil || host != "" && host != "0.0.0.0" && host != "::" && host != address {
+		return Metrics{}
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || number == 0 {
+		return Metrics{}
+	}
 	ip, err := netip.ParseAddr(address)
 	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
-		return nil, ErrObservation
+		return Metrics{}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+ip.String()+":9962/metrics", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(ip.String(), port)+"/metrics", nil)
 	if err != nil {
-		return nil, err
+		return Metrics{}
 	}
 	res, err := metricsClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrObservation, err)
+		return Metrics{}
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
-		return nil, ErrObservation
+		return Metrics{}
 	}
 	body := &io.LimitedReader{R: res.Body, N: 16 << 20}
-	up, err := samples(body, bgpName(l), spec, routes)
+	result := samples(body, bgpName(l), spec)
 	if body.N == 0 {
-		return nil, ErrObservation
+		return Metrics{}
 	}
-	return up, err
+	return result
 }
 
-// A session gauge is present even for a down neighbor. The corresponding
-// route gauge can disappear. Never turn its absence into a zero count.
-func samples(r io.Reader, instance string, spec api.TunnelSpec, routes *int32) ([]string, error) {
+func samples(r io.Reader, instance string, spec api.TunnelSpec) Metrics {
 	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, err := parser.TextToMetricFamilies(r)
 	if err != nil {
-		return nil, ErrObservation
+		return Metrics{}
 	}
-	metric := "cilium_bgp_control_plane_session_state"
-	if routes != nil {
-		metric = "cilium_bgp_control_plane_advertised_routes"
-	}
-	seen := map[netip.Addr]bool{}
-	var up []string
-	for _, m := range families[metric].GetMetric() {
-		labels := map[string]string{}
-		for _, pair := range m.Label {
-			labels[pair.GetName()] = pair.GetValue()
-		}
-		if labels["instance_name"] != instance || routes != nil && (labels["afi"] != "ipv4" || labels["safi"] != "unicast") {
-			continue
-		}
-		peer, err := netip.ParseAddrPort(labels["neighbor"])
-		if err != nil || peer.Port() != 179 || !slices.Contains(spec.GRE.RemoteAddresses, peer.Addr().String()) || seen[peer.Addr()] ||
-			labels["local_asn"] != strconv.FormatInt(int64(spec.BGP.LocalASN), 10) ||
-			labels["neighbor_asn"] != strconv.FormatInt(int64(spec.BGP.RemoteASN), 10) || m.GetGauge() == nil {
-			return nil, ErrObservation
-		}
-		seen[peer.Addr()] = true
-		value := m.GetGauge().GetValue()
-		switch {
-		case routes != nil:
-			if value != float64(*routes) {
-				return nil, ErrObservation
+	// Cilium omits route gauges for down neighbors. Missing, duplicate
+	// or ambiguous samples cannot attest to a zero route count.
+	gauges := func(metric string, max float64) []int32 {
+		values := make(map[string]int32, 2)
+		for _, m := range families["cilium_bgp_control_plane_"+metric].GetMetric() {
+			labels := map[string]string{}
+			for _, pair := range m.Label {
+				labels[pair.GetName()] = pair.GetValue()
 			}
-		case value == 1:
-			up = append(up, peer.Addr().String())
-		case value != 0:
-			return nil, ErrObservation
+			if labels["instance_name"] != instance || metric == "advertised_routes" && (labels["afi"] != "ipv4" || labels["safi"] != "unicast") {
+				continue
+			}
+			ip, port, err := net.SplitHostPort(labels["neighbor"])
+			_, duplicate := values[ip]
+			if err != nil || port != "179" || duplicate || !slices.Contains(spec.GRE.RemoteAddresses, ip) ||
+				labels["local_asn"] != strconv.FormatInt(int64(spec.BGP.LocalASN), 10) ||
+				labels["neighbor_asn"] != strconv.FormatInt(int64(spec.BGP.RemoteASN), 10) || m.GetGauge() == nil {
+				return nil
+			}
+			value := m.GetGauge().GetValue()
+			if value < 0 || value > max || math.Trunc(value) != value {
+				return nil
+			}
+			values[ip] = int32(value)
+		}
+		if len(values) != 2 {
+			return nil
+		}
+		return []int32{values[spec.GRE.RemoteAddresses[0]], values[spec.GRE.RemoteAddresses[1]]}
+	}
+	result := Metrics{Advertised: gauges("advertised_routes", math.MaxInt32)}
+	if states := gauges("session_state", 1); states != nil {
+		result.Established = make([]string, 0, 2)
+		for i, state := range states {
+			if state == 1 {
+				result.Established = append(result.Established, spec.GRE.RemoteAddresses[i])
+			}
 		}
 	}
-	if len(seen) != 2 {
-		return nil, ErrObservation
-	}
-	slices.Sort(up)
-	return up, nil
+	return result
 }

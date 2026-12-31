@@ -74,14 +74,12 @@ func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, leases 
 			reservationConflict(l.Spec, l, leases, nil) == nil && (host.node == nil || selector.Matches(labels.Set(host.node.Labels))) {
 			keep = snapshot.retained(g.Spec.Services, l.Spec.NodeRef.Name, u.Admitted)
 			if len(keep) > 0 && host.node != nil && host.tunnel != nil {
-				up, err := r.bgp.HasSession(ctx, host.node, l, host.tunnel, configs)
+				up, err := r.bgp.Inspect(ctx, host.node, l, host.tunnel, configs)
 				switch {
-				case errors.Is(err, cilium.ErrConflict):
+				case errors.Is(err, cilium.ErrConflict), sessionsDown(up):
 					keep = nil
 				case err != nil:
 					pending = err
-				case !up:
-					keep = nil
 				}
 			}
 		}
@@ -92,7 +90,7 @@ func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, leases 
 	return pending
 }
 
-func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, snapshot selection, configs *cilium.Selectors) error {
+func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, remote []string, snapshot selection, configs *cilium.Selectors) error {
 	if !readyTunnel(t) {
 		return r.bgp.Unpublish(ctx, l)
 	}
@@ -107,7 +105,7 @@ func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev
 			}
 		}
 	}
-	status, err := r.bgp.Configure(ctx, n, l, t, configs, expected)
+	reported, err := r.bgp.Configure(ctx, n, l, t, configs)
 	if err != nil {
 		if errors.Is(err, cilium.ErrConflict) {
 			if withdraw := r.bgp.Unpublish(ctx, l); withdraw != nil {
@@ -122,13 +120,7 @@ func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev
 		}
 		return fmt.Errorf("%w %s on node %s", errDevice, t.Status.Interface, n.Name)
 	}
-	return r.writeGrants(ctx, g, l, snapshot.rows, status, grants, func() ([]string, error) {
-		return cilium.LiveSessions(ctx, internalIP(n), l, t.Spec)
-	})
-}
-
-func (r *reconciler) writeGrants(ctx context.Context, g *api.NektarGateway, l *api.NektarAddressLease, rows []services.Resolved, status api.BGPStatus, grants cilium.Grants, sessions func() ([]string, error)) error {
-	existing, err := r.bgp.Advertisement(ctx, l, g.Spec.Services, rows)
+	existing, err := r.bgp.Advertisement(ctx, l, g.Spec.Services, snapshot.rows)
 	if err != nil {
 		return err
 	}
@@ -136,22 +128,42 @@ func (r *reconciler) writeGrants(ctx context.Context, g *api.NektarGateway, l *a
 	if existing != nil {
 		prior = existing.Admitted
 	}
-	// Check both peers in the same live scrape only when adding grants.
-	if len(status.Established) == 2 && len(grants) > 0 && !maps.Equal(grants, prior) {
-		live, err := sessions()
-		if err != nil {
-			return err
-		}
-		if len(live) < 2 {
-			status.Established = live
-			status.RoutesMatched = false
-		}
+	// Check the speaker on admission or when status reporting is disabled.
+	var live []string
+	if reported == nil || len(reported) == 2 && len(grants) > 0 && !maps.Equal(grants, prior) {
+		live = snapshot.settings.Metrics(ctx, internalIP(n), l, t.Spec).Established
 	}
+	status := api.BGPStatus{Node: n.Name, ExpectedIPv4: expected}
+	status.Established, status.SessionSource = sessions(live, reported, remote)
 	g.Status.BGP = append(g.Status.BGP, status)
-	if len(status.Established) == 0 {
+	return r.writeGrants(ctx, g, l, existing, grants, status.Established)
+}
+
+// Only fall back when a source has no report. An empty report means
+// both neighbors are down.
+func sessions(live, reported, remote []string) ([]string, string) {
+	switch {
+	case live != nil:
+		return live, "CiliumMetrics"
+	case reported != nil:
+		return reported, "CiliumStatus"
+	case remote != nil:
+		return remote, "TransitGateway"
+	}
+	return nil, ""
+}
+
+func sessionsDown(up []string) bool {
+	return up != nil && len(up) == 0
+}
+
+func (r *reconciler) writeGrants(ctx context.Context, g *api.NektarGateway, l *api.NektarAddressLease, existing *cilium.Advertisement, grants cilium.Grants, up []string) error {
+	switch {
+	case sessionsDown(up):
 		grants = nil
-	} else if len(status.Established) == 1 {
-		maps.DeleteFunc(grants, func(k services.Key, v string) bool { return prior[k] != v })
+	case len(up) < 2:
+		// With one neighbor or no observations, never widen a grant.
+		maps.DeleteFunc(grants, func(k services.Key, v string) bool { return existing == nil || existing.Admitted[k] != v })
 	}
 	if len(grants) == 0 {
 		return r.bgp.Advertise(ctx, g.Spec.Services, l, existing, nil)
@@ -165,6 +177,9 @@ func (r *reconciler) writeGrants(ctx context.Context, g *api.NektarGateway, l *a
 	}
 	if err := r.bgp.Advertise(ctx, g.Spec.Services, l, existing, grants); err != nil {
 		return err
+	}
+	if up == nil {
+		return nil
 	}
 	for i := range g.Status.Services {
 		s := &g.Status.Services[i]

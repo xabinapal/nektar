@@ -26,10 +26,12 @@ const (
 
 func nodeName(id types.UID) string { return "nektar-node-" + string(id) }
 
+func peerName(i int) string { return fmt.Sprintf("a%d", i+1) }
+
 func instanceSpec(l *api.NektarAddressLease, t *api.NektarTunnel) object {
 	var peers []any
 	for i, ip := range t.Spec.GRE.RemoteAddresses {
-		peers = append(peers, object{"name": fmt.Sprintf("a%d", i+1), "peerASN": int64(t.Spec.BGP.RemoteASN), "peerAddress": ip, "peerConfigRef": object{"name": bgpName(l)}})
+		peers = append(peers, object{"name": peerName(i), "peerASN": int64(t.Spec.BGP.RemoteASN), "peerAddress": ip, "peerConfigRef": object{"name": bgpName(l)}})
 	}
 	return object{"name": bgpName(l), "localASN": int64(t.Spec.BGP.LocalASN), "peers": peers}
 }
@@ -55,6 +57,11 @@ type membership struct {
 // can still be repaired or removed while new membership is blocked.
 func (m *membership) canJoin() bool {
 	return !m.ambiguous && len(m.instances) < MaxInstances
+}
+
+func (m *membership) selects(host string) bool {
+	selector, _, _ := unstructured.NestedFieldNoCopy(m.config.Object, "spec", "nodeSelector")
+	return reflect.DeepEqual(selector, nodeSelector(host))
 }
 
 func (r Client) members(ctx context.Context, node api.NodeReference) (*membership, error) {
@@ -138,10 +145,9 @@ func (r Client) change(ctx context.Context, m *membership, l *api.NektarAddressL
 		m.instances = slices.Delete(m.instances, index, index+1)
 		m.owners = slices.DeleteFunc(m.owners, func(o metav1.OwnerReference) bool { return o.UID == l.UID })
 	} else {
-		selector := nodeSelector(host)
 		if u.GetResourceVersion() == "" {
-			u.Object["spec"] = object{"nodeSelector": selector}
-		} else if !reflect.DeepEqual(u.Object["spec"].(object)["nodeSelector"], selector) {
+			u.Object["spec"] = object{"nodeSelector": nodeSelector(host)}
+		} else if !m.selects(host) {
 			return ErrConflict
 		}
 		switch {

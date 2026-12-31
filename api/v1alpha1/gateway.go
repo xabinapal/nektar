@@ -139,9 +139,11 @@ type PendingPlacement struct {
 type BGPStatus struct {
 	Node string `json:"node"`
 	// Each neighbor has an independent session on the same path.
-	Established   []string `json:"established,omitempty"`
-	ExpectedIPv4  int32    `json:"expectedIPv4"`
-	RoutesMatched bool     `json:"routesMatched"`
+	Established  []string `json:"established,omitempty"`
+	ExpectedIPv4 int32    `json:"expectedIPv4"`
+	// SessionSource identifies the observation used for this peer.
+	// An absent source means neither side reported the sessions.
+	SessionSource string `json:"sessionSource,omitempty"`
 }
 
 type GatewayStatus struct {

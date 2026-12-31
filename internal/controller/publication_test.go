@@ -110,20 +110,21 @@ func TestWriteGrants(t *testing.T) {
 	one := cilium.Grants{a: (services.Resolved{UID: "a"}).Fingerprint()}
 	both := maps.Clone(one)
 	both[b] = (services.Resolved{UID: "b"}).Fingerprint()
-	cached := api.BGPStatus{Established: []string{"169.254.1.2", "169.254.1.3"}}
+	up := []string{"169.254.1.2", "169.254.1.3"}
+	var prior *cilium.Advertisement
 	for _, tc := range []struct {
 		name       string
-		live       int
+		sessions   []string
 		want, keep cilium.Grants
 		conflict   bool
 	}{
-		{"one cannot start", 1, one, nil, false},
-		{"checkpoint fails", 2, one, nil, true},
-		{"first publication", 2, one, one, false},
-		{"unchanged", 0, one, one, false},
-		{"one cannot expand", 1, both, one, false},
-		{"zero withdraws", 0, both, nil, false},
-		{"both readmit", 2, both, both, false},
+		{"one cannot start", up[:1], one, nil, false},
+		{"checkpoint fails", up, one, nil, true},
+		{"first publication", up, one, one, false},
+		{"missing status cannot expand", nil, both, one, false},
+		{"one cannot expand", up[:1], both, one, false},
+		{"zero withdraws", up[:0], both, nil, false},
+		{"both readmit", up, both, both, false},
 	} {
 		if err := c.Get(ctx, client.ObjectKeyFromObject(l), l); err != nil {
 			t.Fatal(err)
@@ -131,9 +132,7 @@ func TestWriteGrants(t *testing.T) {
 		if tc.conflict {
 			l.ResourceVersion = "1"
 		}
-		err := r.writeGrants(ctx, &g, l, nil, cached, maps.Clone(tc.want), func() ([]string, error) {
-			return cached.Established[:tc.live], nil
-		})
+		err := r.writeGrants(ctx, &g, l, prior, maps.Clone(tc.want), tc.sessions)
 		if tc.conflict && !apierrors.IsConflict(err) || !tc.conflict && err != nil && !errors.Is(err, cilium.ErrPending) {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
@@ -141,6 +140,7 @@ func TestWriteGrants(t *testing.T) {
 		if err != nil || (got == nil) != (tc.keep == nil) || got != nil && !maps.Equal(got.Admitted, tc.keep) {
 			t.Fatalf("%s: %+v, %v", tc.name, got, err)
 		}
+		prior = got
 		if err := c.Get(ctx, client.ObjectKeyFromObject(l), l); err != nil || got != nil && !l.Status.Published {
 			t.Fatalf("%s: missing checkpoint: %v", tc.name, err)
 		}

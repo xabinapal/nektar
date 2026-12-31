@@ -2,6 +2,7 @@ package cilium
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,88 +57,73 @@ func TestSessionIdentity(t *testing.T) {
 	tunnel.Spec.BGP = api.TunnelBGP{LocalASN: 65010, RemoteASN: 64512}
 	tunnel.Spec.GRE.RemoteAddresses = []string{"169.254.100.2", "169.254.100.3"}
 	node := resource(nodeConfig, "edge")
-	instance := instanceSpec(l, tunnel)
+	peers := []any{
+		object{"name": "a1", "peerAddress": "169.254.100.2", "peerASN": int64(64512), "peeringState": "established"},
+		object{"name": "a2", "peerAddress": "169.254.100.3", "peerASN": int64(64512), "peeringState": "established"},
+	}
+	instance := object{"name": "nektar-lease", "localASN": int64(65010), "peers": peers}
 	node.Object["status"] = object{"bgpInstances": []any{object{"name": "other", "localASN": int64(65010)}, instance}}
-	peers := instance["peers"].([]any)
-	for _, p := range peers {
-		p.(object)["peeringState"] = "established"
-		p.(object)["routeCount"] = []any{object{"afi": "ipv4", "safi": "unicast", "advertised": int64(1)}}
-	}
-	check := func(sessions int, matched bool) {
+	check := func(want []string) {
 		t.Helper()
-		got := observe(node, l, tunnel, 1)
-		if len(got.Established) != sessions || got.RoutesMatched != matched {
-			t.Fatalf("unexpected status %+v", got)
+		got := observe(node, l, tunnel)
+		if !slices.Equal(got, want) || (got == nil) != (want == nil) {
+			t.Fatalf("got sessions %#v, want %#v", got, want)
 		}
 	}
-	check(2, true)
+	check(tunnel.Spec.GRE.RemoteAddresses)
 	peers[0], peers[1] = peers[1], peers[0]
-	check(2, true)
-	saved := node.Object["status"]
-	node.Object["status"] = object{"bgpInstances": []any{instance, object{"name": "other", "peers": peers}}}
-	check(0, false)
-	node.Object["status"] = object{"bgpInstances": []any{instance, instance}}
-	check(0, false)
-	node.Object["status"] = saved
-	peers[0].(object)["peerASN"] = int64(123)
-	check(1, true)
-	peers[1].(object)["routeCount"] = nil
-	check(1, false)
+	check(tunnel.Spec.GRE.RemoteAddresses)
+	peers[0].(object)["peeringState"] = "idle"
+	check(tunnel.Spec.GRE.RemoteAddresses[:1])
 	peers[1].(object)["peeringState"] = "idle"
-	check(0, false)
-	peers[1].(object)["peeringState"] = "established"
-	instance["name"] = "old"
-	check(0, false)
+	check([]string{})
+	peers[0].(object)["peeringState"] = "unknown"
+	check(nil)
+	peers[0].(object)["peeringState"] = "idle"
+	peers[0].(object)["peerASN"] = int64(123)
+	check(nil)
+	peers[0].(object)["peerASN"] = int64(64512)
+	node.Object["status"] = object{"bgpInstances": []any{instance, object{"name": "other", "peers": peers}}}
+	check(nil)
+	node.Object["status"] = object{"bgpInstances": []any{instance, instance}}
+	check(nil)
+	delete(node.Object, "status")
+	check(nil)
 }
 
-func TestLiveRouteCounts(t *testing.T) {
-	var spec api.TunnelSpec
-	spec.BGP = api.TunnelBGP{LocalASN: 65010, RemoteASN: 64512}
-	spec.GRE.RemoteAddresses = []string{"169.254.100.2", "169.254.100.3"}
-	const metric = "cilium_bgp_control_plane_advertised_routes"
-	sample := func(last, count int) string {
-		return fmt.Sprintf("%s{instance_name=\"peer\",neighbor=\"169.254.100.%d:179\",local_asn=\"65010\",neighbor_asn=\"64512\",afi=\"ipv4\",safi=\"unicast\"} %d\n", metric, last, count)
-	}
-	empty := sample(2, 0) + sample(3, 0)
-	for _, tc := range []struct {
-		samples string
-		want    int32
-		ok      bool
-	}{
-		{empty, 0, true}, {sample(2, 1) + sample(3, 1), 1, true},
-		{"", 0, false}, {sample(2, 0), 0, false}, {sample(2, 0) + sample(2, 0), 0, false},
-		{sample(2, 0) + sample(3, 1), 0, false}, {sample(2, 0) + sample(4, 0), 0, false},
-		{strings.ReplaceAll(empty, "peer", "old"), 0, false}, {strings.ReplaceAll(empty, "64512", "123"), 0, false},
-		{strings.ReplaceAll(empty, "ipv4", "ipv6"), 0, false}, {empty, 1, false},
-	} {
-		r := strings.NewReader("# TYPE " + metric + " gauge\n" + tc.samples)
-		if _, err := samples(r, "peer", spec, &tc.want); (err == nil) != tc.ok {
-			t.Errorf("expected %d, samples %s: %v", tc.want, tc.samples, err)
-		}
-	}
-}
-
-func TestLiveSessions(t *testing.T) {
+func TestSpeakerMetrics(t *testing.T) {
 	spec := api.TunnelSpec{BGP: api.TunnelBGP{LocalASN: 65010, RemoteASN: 64512}}
 	spec.GRE.RemoteAddresses = []string{"169.254.100.2", "169.254.100.3"}
-	const metric = "cilium_bgp_control_plane_session_state"
-	sample := func(last, state int) string {
-		return fmt.Sprintf(`%s{instance_name="peer",neighbor="169.254.100.%d:179",local_asn="65010",neighbor_asn="64512"} %d`+"\n", metric, last, state)
+	const session = "cilium_bgp_control_plane_session_state"
+	const routes = "cilium_bgp_control_plane_advertised_routes"
+	const header = "# TYPE " + session + " gauge\n# TYPE " + routes + " gauge\n"
+	sample := func(metric string, last, value int) string {
+		family := ""
+		if metric == routes {
+			family = `,afi="ipv4",safi="unicast"`
+		}
+		return fmt.Sprintf(`%s{instance_name="peer",neighbor="169.254.100.%d:179",local_asn="65010",neighbor_asn="64512"%s} %d`+"\n", metric, last, family, value)
 	}
-	up := sample(2, 1) + sample(3, 1)
+	up := sample(session, 2, 1) + sample(session, 3, 1)
+	withdrawn := sample(routes, 2, 0) + sample(routes, 3, 0)
 	for _, tc := range []struct {
-		data  string
-		count int
+		data   string
+		active []string
+		counts []int32
 	}{
-		{up, 2}, {sample(2, 0) + sample(3, 1), 1}, {sample(2, 0) + sample(3, 0), 0},
-		{sample(2, 1), -1}, {up + sample(3, 0), -1}, {sample(2, 1) + sample(3, 2), -1},
-		{strings.ReplaceAll(up, "peer", "sibling"), -1}, {up + strings.ReplaceAll(up, "peer", "sibling"), 2},
-		{strings.ReplaceAll(up, ":179", ":180"), -1}, {strings.ReplaceAll(up, "65010", "65011"), -1},
+		{up + withdrawn, spec.GRE.RemoteAddresses, []int32{0, 0}},
+		{up + sample(routes, 3, 3) + sample(routes, 2, 2), spec.GRE.RemoteAddresses, []int32{2, 3}},
+		{sample(session, 2, 0) + sample(session, 3, 1) + sample(routes, 3, 1), spec.GRE.RemoteAddresses[1:], nil},
+		{sample(session, 2, 0) + sample(session, 3, 0), []string{}, nil},
+		{up + sample(session, 3, 0) + withdrawn + sample(routes, 3, 0), nil, nil},
+		{strings.ReplaceAll(up+withdrawn, "peer", "other"), nil, nil},
+		{strings.ReplaceAll(up+withdrawn, "64512", "123"), nil, nil},
+		{strings.ReplaceAll(up+withdrawn, ":179", ":180"), nil, nil},
+		{strings.ReplaceAll(withdrawn, "ipv4", "ipv6"), nil, nil},
 	} {
-		r := strings.NewReader("# TYPE " + metric + " gauge\n" + tc.data)
-		got, err := samples(r, "peer", spec, nil)
-		if (err != nil) != (tc.count < 0) || err == nil && len(got) != tc.count {
-			t.Errorf("sessions %v, %v for %s", got, err, tc.data)
+		got := samples(strings.NewReader(header+tc.data), "peer", spec)
+		if !slices.Equal(got.Established, tc.active) || (got.Established == nil) != (tc.active == nil) || !slices.Equal(got.Advertised, tc.counts) {
+			t.Errorf("got %+v for %s", got, tc.data)
 		}
 	}
 }

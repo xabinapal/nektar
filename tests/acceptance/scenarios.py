@@ -135,8 +135,8 @@ def bgp_status(entries):
 
 
 def sessions_match(workers, tunnels, peers, bgp, down, target=None):
-    # A neighbor belongs to a particular worker and Connect peer, even during failover.
-    observed = {b["node"]: set(b.get("established", [])) for b in bgp}
+    # An empty neighbor list confirms session loss only with a reported source.
+    observed = {b["node"]: set(b.get("established", [])) for b in bgp if b.get("sessionSource")}
     configs = {p["TransitGatewayConnectPeerId"]: p["ConnectPeerConfiguration"] for p in peers}
     if (
         observed.keys() != workers.keys()
@@ -218,7 +218,7 @@ def published(gateway, name, vip, paths, steady):
     services = status.get("services", [])
     if steady and (
         any(s.get("configuredPaths", paths) < paths for s in services)
-        or any("established" in b and len(b["established"]) < 2 for b in bgp)
+        or any(b.get("sessionSource") and len(b.get("established", [])) < 2 for b in bgp)
     ):
         raise RuntimeError(f"Lost a path or BGP neighbor on {name}")
     want = {("default", "echo-cluster", "ClusterIP"): vip}
@@ -363,7 +363,7 @@ def convergence(
             current = {
                 "conditions": {c["type"]: c["reason"] for c in status.get("conditions", [])},
                 "assigned": status.get("assigned", 0),
-                "bgp": {b["node"]: b.get("established", []) for b in status.get("bgp", [])},
+                "bgp": status.get("bgp", []),
                 "paths": {s["name"]: s.get("configuredPaths") for s in status.get("services", [])},
             }
             if current != progress.get(name):

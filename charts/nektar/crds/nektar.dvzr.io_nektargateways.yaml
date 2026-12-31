@@ -348,12 +348,14 @@ spec:
                       type: integer
                     node:
                       type: string
-                    routesMatched:
-                      type: boolean
+                    sessionSource:
+                      description: |-
+                        SessionSource identifies the observation used for this peer.
+                        An absent source means neither side reported the sessions.
+                      type: string
                   required:
                   - expectedIPv4
                   - node
-                  - routesMatched
                   type: object
                 type: array
                 x-kubernetes-list-map-keys:

@@ -38,13 +38,20 @@ class AcceptanceTest(TestCase):
             "TransitGatewayConnectPeerId": "peer",
             "ConnectPeerConfiguration": {"PeerAddress": "10.10.0.1", "BgpConfigurations": sessions},
         }
-        bgp = [{"node": "node", "established": [neighbors[1]]}]
+        bgp = [{"node": "node", "sessionSource": "CiliumStatus", "established": [neighbors[1]]}]
         target = scenarios.fault_target(workers, tunnel)
         args = workers, [tunnel], [peer], bgp, {neighbors[0]}
         self.assertFalse(scenarios.sessions_match(*args, target))
         sessions[0]["BgpStatus"] = "down"
         self.assertTrue(scenarios.sessions_match(*args, target))
         self.assertFalse(scenarios.sessions_match(*args, target | {"peer": "other"}))
+
+        sessions[1]["BgpStatus"] = "down"
+        bgp = [{"node": "node"}]
+        args = workers, [tunnel], [peer], bgp, set(neighbors)
+        self.assertFalse(scenarios.sessions_match(*args, target))
+        bgp[0]["sessionSource"] = "TransitGateway"
+        self.assertTrue(scenarios.sessions_match(*args, target))
 
     def test_path_evidence_excludes_bgp_and_unpaired_flows(self):
         packets = """IP 10.20.0.4.100 > 10.250.0.10.8080: Flags [S], seq 1

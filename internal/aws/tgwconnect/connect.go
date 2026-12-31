@@ -22,6 +22,23 @@ func tag(tags []types.Tag, name string) string {
 	return ""
 }
 
+// Established returns the remote view of an already verified assignment.
+// A missing status differs from two neighbors explicitly reported down.
+func (peer *Peer) Established() []string {
+	up := make([]string, 0, 2)
+	for _, b := range peer.raw.ConnectPeerConfiguration.BgpConfigurations {
+		switch b.BgpStatus {
+		case types.BgpStatusUp:
+			up = append(up, aws.ToString(b.TransitGatewayAddress))
+		case types.BgpStatusDown:
+		default:
+			return nil
+		}
+	}
+	slices.Sort(up)
+	return up
+}
+
 // Assignment uses the two neighbors returned by EC2, independent of their order.
 func (peer *Peer) Assignment(g *api.NektarGateway, n *corev1.Node, lease api.AddressLeaseSpec) (api.TunnelSpec, error) {
 	p := peer.raw

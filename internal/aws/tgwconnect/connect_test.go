@@ -103,6 +103,14 @@ func TestPeerIdentity(t *testing.T) {
 				if err != nil || s.GatewayRef.UID != "gateway" || s.AssignmentGeneration != 5 || s.GRE.RemoteAddresses[0] != "169.254.100.2" {
 					t.Fatalf("bad assignment: %+v %v", s, err)
 				}
+				if p.Established() != nil {
+					t.Fatal("treated missing remote status as two down sessions")
+				}
+				config.BgpConfigurations[0].BgpStatus = types.BgpStatusUp
+				config.BgpConfigurations[1].BgpStatus = types.BgpStatusDown
+				if up := p.Established(); len(up) != 1 || up[0] != "169.254.100.3" {
+					t.Fatalf("remote session on the wrong neighbor: %v", up)
+				}
 			} else if err == nil {
 				t.Fatalf("accepted %+v", s)
 			}

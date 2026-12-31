@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/dvzrio/nektar/api/v1alpha1"
@@ -83,19 +84,22 @@ func testMembership(t *testing.T, c client.Client) {
 	}
 	a, b := lease("a", "169.254.100.0/29"), lease("b", "169.254.100.8/29")
 	speaker := cilium.Client{ClusterUID: "cluster", Reader: c, Writer: c}
-	var observed api.BGPStatus
-	add := func(l *api.NektarAddressLease) error {
-		ips := []string{"169.254.100.2", "169.254.100.3"}
-		if l == b {
-			ips = []string{"169.254.100.10", "169.254.100.11"}
-		}
+	neighbors := map[types.UID][]string{
+		a.UID: {"169.254.100.2", "169.254.100.3"},
+		b.UID: {"169.254.100.10", "169.254.100.11"},
+	}
+	add := func(l *api.NektarAddressLease) ([]string, error) {
 		tunnel := &api.NektarTunnel{}
 		tunnel.Status.Interface = "nkt" + l.Name
-		tunnel.Spec.GRE.RemoteAddresses = ips
+		tunnel.Spec.GRE.RemoteAddresses = neighbors[l.UID]
 		tunnel.Spec.BGP = api.TunnelBGP{LocalASN: 65010, RemoteASN: 64512}
-		var err error
-		observed, err = speaker.Configure(ctx, n, l, tunnel, &cilium.Selectors{}, 0)
-		return err
+		return speaker.Configure(ctx, n, l, tunnel, &cilium.Selectors{})
+	}
+	awaitProjection := func(l *api.NektarAddressLease) {
+		t.Helper()
+		if observed, err := add(l); !errors.Is(err, cilium.ErrPending) || observed != nil {
+			t.Fatalf("admitted a path without its projected configuration: %v %v", observed, err)
+		}
 	}
 	aggregate := func() *unstructured.Unstructured {
 		obj := resource("CiliumBGPClusterConfig", "nektar-node-"+string(n.UID))
@@ -108,7 +112,7 @@ func testMembership(t *testing.T, c client.Client) {
 	if err := speaker.CanAdd(ctx, n, &cilium.Selectors{}); !errors.Is(err, cilium.ErrConflict) {
 		t.Fatalf("preflight missed competing selector: %v", err)
 	}
-	if err := add(a); !errors.Is(err, cilium.ErrConflict) {
+	if _, err := add(a); !errors.Is(err, cilium.ErrConflict) {
 		t.Fatalf("missed CiliumNode selector: %v", err)
 	}
 	must(c.Delete(ctx, other))
@@ -125,14 +129,14 @@ func testMembership(t *testing.T, c client.Client) {
 		}
 		must(speaker.Remove(ctx, l, false))
 	}
-	if err := add(a); !errors.Is(err, cilium.ErrConflict) {
+	if _, err := add(a); !errors.Is(err, cilium.ErrConflict) {
 		t.Fatalf("used a stale projection: %v", err)
 	}
 	if err := speaker.CanAdd(ctx, n, &cilium.Selectors{}); !errors.Is(err, cilium.ErrConflict) {
 		t.Fatalf("accepted previous owner UID: %v", err)
 	}
 	must(c.Delete(ctx, stale))
-	must(add(a))
+	awaitProjection(a)
 	must(speaker.CanAdd(ctx, n, &cilium.Selectors{}))
 	wrong := aggregate()
 	instances, _, err := unstructured.NestedSlice(wrong.Object, "spec", "bgpInstances")
@@ -144,18 +148,18 @@ func testMembership(t *testing.T, c client.Client) {
 	if err := speaker.CanAdd(ctx, n, &cilium.Selectors{}); !errors.Is(err, cilium.ErrConflict) {
 		t.Fatalf("missed neighbor outside its lease: %v", err)
 	}
-	must(add(a))
+	awaitProjection(a)
 	original := aggregate()
 	speaker.Writer = membershipWrite{Writer: c, before: func() {
 		original.SetAnnotations(map[string]string{"competing": "update"})
 		must(c.Update(ctx, original))
 	}}
-	if err := add(b); !apierrors.IsConflict(err) {
+	if _, err := add(b); !apierrors.IsConflict(err) {
 		t.Fatalf("stale membership write: %v", err)
 	}
 	errLost := errors.New("lost update response")
 	speaker.Writer = membershipWrite{Writer: c, after: errLost}
-	if err := add(b); !errors.Is(err, errLost) {
+	if _, err := add(b); !errors.Is(err, errLost) {
 		t.Fatalf("lost response: %v", err)
 	}
 	both := aggregate()
@@ -163,43 +167,45 @@ func testMembership(t *testing.T, c client.Client) {
 		t.Fatal(both)
 	}
 	speaker.Writer = c
-	must(add(b))
+	awaitProjection(b)
 	if both.GetResourceVersion() != aggregate().GetResourceVersion() {
 		t.Error("replayed write on restart")
 	}
-	// The generated spec can update before status catches up. Keep the
-	// departing peer config while either still includes the old member.
+	// Cilium can report sessions before the projected spec catches up.
 	generated := resource("CiliumBGPNodeConfig", n.Name)
 	generated.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(both, both.GroupVersionKind())})
 	generated.Object["spec"] = original.Object["spec"]
-	status := both.DeepCopy().Object["spec"].(map[string]any)
-	for _, raw := range status["bgpInstances"].([]any) {
-		for _, peer := range raw.(map[string]any)["peers"].([]any) {
-			peer.(map[string]any)["peeringState"] = "established"
-		}
+	established := func(l *api.NektarAddressLease) map[string]any {
+		ips := neighbors[l.UID]
+		return map[string]any{"name": "nektar-" + string(l.UID), "localASN": int64(65010), "peers": []any{
+			map[string]any{"name": "a1", "peerAddress": ips[0], "peerASN": int64(64512), "peeringState": "established"},
+			map[string]any{"name": "a2", "peerAddress": ips[1], "peerASN": int64(64512), "peeringState": "established"},
+		}}
 	}
-	generated.Object["status"] = status
+	generated.Object["status"] = map[string]any{"bgpInstances": []any{established(a), established(b)}}
 	must(c.Create(ctx, generated))
 	must(speaker.CanAdd(ctx, n, &cilium.Selectors{}))
-	must(add(b))
-	if len(observed.Established) != 0 {
-		t.Fatal("used stale status before the new member appeared")
-	}
-	must(add(a))
-	if len(observed.Established) != 2 {
+	awaitProjection(b)
+	observed, err := add(a)
+	must(err)
+	if !slices.Equal(observed, neighbors[a.UID]) {
 		t.Fatal("lost the incumbent during projection lag")
 	}
+	// Keep the departing peer config while either section still has it.
 	peer := resource("CiliumBGPPeerConfig", "nektar-"+string(b.UID))
 	generated.SetOwnerReferences(nil)
-	for _, section := range []string{"status", "spec"} {
-		generated.Object["spec"], generated.Object["status"] = original.Object["spec"], original.Object["spec"]
-		generated.Object[section] = both.Object["spec"]
+	awaitRemoval := func(section string) {
+		t.Helper()
 		must(c.Update(ctx, generated))
 		if err := speaker.Remove(ctx, b, false); !errors.Is(err, cilium.ErrPending) {
 			t.Fatalf("waiting for generated %s: %v", section, err)
 		}
 		must(c.Get(ctx, client.ObjectKeyFromObject(peer), peer))
 	}
+	awaitRemoval("status")
+	generated.Object["status"] = map[string]any{"bgpInstances": []any{established(a)}}
+	generated.Object["spec"] = both.Object["spec"]
+	awaitRemoval("spec")
 	generated.Object["spec"] = original.Object["spec"]
 	must(c.Update(ctx, generated))
 	remove(b)
@@ -208,9 +214,9 @@ func testMembership(t *testing.T, c client.Client) {
 	if !reflect.DeepEqual(original.Object["spec"], after.Object["spec"]) || !slices.Equal(original.GetOwnerReferences(), after.GetOwnerReferences()) {
 		t.Fatal("sibling changed on removal")
 	}
-	must(add(b))
+	awaitProjection(b)
 	remove(a)
-	must(add(a))
+	awaitProjection(a)
 	if !reflect.DeepEqual(both.Object["spec"], aggregate().Object["spec"]) {
 		t.Error("membership depends on insertion order")
 	}

@@ -609,5 +609,5 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwcon
 	if current(&t, "HostObserved") {
 		g.Status.Observed++
 	}
-	return r.publish(ctx, g, n, l, &t, snapshot, configs)
+	return r.publish(ctx, g, n, l, &t, p.Established(), snapshot, configs)
 }
