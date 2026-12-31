@@ -156,14 +156,11 @@ spec:
                 type: string
               creating:
                 type: boolean
-              draining:
+              drainingSince:
                 description: Once retirement starts it must finish, even if placement
                   changes again.
-                type: boolean
-              published:
-                description: Published requires a live withdrawal observation before
-                  BGP teardown.
-                type: boolean
+                format: date-time
+                type: string
               transitGatewayOuterAddress:
                 type: string
               unavailableSince:

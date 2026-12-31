@@ -50,11 +50,9 @@ type AddressLeaseSpec struct {
 type AddressLeaseStatus struct {
 	// UnavailableSince starts the replacement grace period, never a deletion deadline.
 	UnavailableSince *metav1.Time `json:"unavailableSince,omitempty"`
-	// Published requires a live withdrawal observation before BGP teardown.
-	Published bool `json:"published,omitempty"`
 	// Once retirement starts it must finish, even if placement changes again.
-	Draining                   bool   `json:"draining,omitempty"`
-	Creating                   bool   `json:"creating,omitempty"`
-	ConnectPeerID              string `json:"connectPeerID,omitempty"`
-	TransitGatewayOuterAddress string `json:"transitGatewayOuterAddress,omitempty"`
+	DrainingSince              *metav1.Time `json:"drainingSince,omitempty"`
+	Creating                   bool         `json:"creating,omitempty"`
+	ConnectPeerID              string       `json:"connectPeerID,omitempty"`
+	TransitGatewayOuterAddress string       `json:"transitGatewayOuterAddress,omitempty"`
 }

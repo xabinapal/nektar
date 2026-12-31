@@ -47,14 +47,13 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	// later fails. This pass never admits a new Service or a new path.
 	var list corev1.NodeList
 	var hosts map[types.UID]path
-	var configs cilium.Selectors
 	var hostErr error
 	if !deleting {
 		nodeErr := r.reader.List(ctx, &list, r.agentNodes)
 		hosts, hostErr = r.observeHosts(ctx, g, list.Items, nodeErr, local)
 	}
 	snapshot, readErr := r.services(ctx, g)
-	if err := r.restrict(ctx, g, leases.Items, hosts, snapshot, &configs); err != nil {
+	if err := r.restrict(ctx, g, leases.Items, hosts, snapshot); err != nil {
 		return err
 	}
 	if readErr != nil {
@@ -140,7 +139,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	routed, hold := r.routing(ctx, g, found, owned, hold)
 	if hold != nil {
 		for id, l := range owned {
-			if !routed[l.Spec.ConnectAttachmentID] || l.Status.Draining || l.Status.ConnectPeerID == "" || l.Status.TransitGatewayOuterAddress == "" {
+			if !routed[l.Spec.ConnectAttachmentID] || l.Status.DrainingSince != nil || l.Status.ConnectPeerID == "" || l.Status.TransitGatewayOuterAddress == "" {
 				delete(owned, id)
 			}
 		}
@@ -151,7 +150,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 		// Finish one committed drain even after rollback. Never reuse
 		// the retiring node while refreshing the surviving paths.
 		for id, l := range owned {
-			if l.Status.Draining || l.DeletionTimestamp != nil && !claimed(l) {
+			if l.Status.DrainingSince != nil || l.DeletionTimestamp != nil && !claimed(l) {
 				hold = r.removeLease(ctx, g, inv, l)
 				delete(owned, id)
 				break
@@ -188,7 +187,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	if inv.ASN == int64(g.Spec.BGP.LocalASN) {
 		return fmt.Errorf("eBGP requires different ASNs")
 	}
-	occupied, err := r.exclusions(ctx, g, inv, matches, owned, leases.Items, &configs)
+	occupied, err := r.exclusions(ctx, g, inv, matches, owned, leases.Items, &snapshot.selectors)
 	if err != nil {
 		return err
 	}
@@ -202,12 +201,13 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 			return l == nil || l.Status.TransitGatewayOuterAddress == ""
 		})
 	}
-	pending, err := r.refreshPeers(ctx, g, inv, nodes, owned, routed, snapshot, &configs)
+	retiring, successors, need := nextStep(nodes, owned, rows)
+	snapshot.handoff = hold == nil && blocked == nil && retiring != nil && claimed(retiring)
+	pending, err := r.refreshPeers(ctx, g, inv, nodes, owned, routed, snapshot)
 	if err != nil || hold != nil {
 		return errors.Join(hold, err)
 	}
 
-	retiring, successors, need := nextStep(nodes, owned, rows)
 	free, target, err := r.balanceAttachments(ctx, g, inv, found, counts, need, blocked == nil)
 	if err != nil {
 		return err
@@ -216,7 +216,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	var rejected string
 	if pending != nil {
 		l := owned[pending.UID]
-		err = r.peer(ctx, g, inv, l, pending, snapshot, &configs)
+		err = r.peer(ctx, g, inv, l, pending, snapshot)
 		if tgwconnect.Rejection(err) != "CapacityBlocked" || l.Status.Creating || l.Status.ConnectPeerID != "" {
 			return err
 		}
@@ -261,10 +261,8 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 	if err != nil || retiring == nil {
 		return err
 	}
-	if claimed(retiring) {
-		if err := r.replacementReady(ctx, g, nodes, owned); err != nil {
-			return err
-		}
+	if claimed(retiring) && (g.Status.Assigned == 0 || g.Status.Observed != g.Status.Assigned) {
+		return errPending
 	}
 	return r.removeLease(ctx, g, inv, retiring)
 }
@@ -273,7 +271,7 @@ func (r *reconciler) sync(ctx context.Context, g *api.NektarGateway) error {
 // blocks topology changes, but only affects its own grants.
 func (r *reconciler) refreshPeers(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory,
 	nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, routed map[string]bool,
-	snapshot selection, configs *cilium.Selectors,
+	snapshot *publication,
 ) (*corev1.Node, error) {
 	var pending *corev1.Node
 	var firstErr error
@@ -294,7 +292,7 @@ func (r *reconciler) refreshPeers(ctx context.Context, g *api.NektarGateway, inv
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := r.peer(ctx, g, inv, l, n, snapshot, configs); err != nil && firstErr == nil {
+		if err := r.peer(ctx, g, inv, l, n, snapshot); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -379,7 +377,7 @@ func disruptiveCandidate(nodes []*corev1.Node, owned map[types.UID]*api.NektarAd
 
 // Keep one spare during replacement. If several Local Services are moving,
 // retire a peer only when its still eligible Services have a successor.
-// replacementReady checks the actual sessions and route counts before drain.
+// Publication checks the selected peers before committing the drain.
 func nextStep(nodes []*corev1.Node, owned map[types.UID]*api.NektarAddressLease, rows []services.Resolved) (*api.NektarAddressLease, []*corev1.Node, int) {
 	selected := make(map[types.UID]bool, len(nodes))
 	var missing []*corev1.Node
@@ -509,7 +507,7 @@ func (r *reconciler) recordPeer(ctx context.Context, l *api.NektarAddressLease, 
 	return errPending
 }
 
-func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory, l *api.NektarAddressLease, n *corev1.Node, snapshot selection, configs *cilium.Selectors) error {
+func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwconnect.Inventory, l *api.NektarAddressLease, n *corev1.Node, snapshot *publication) error {
 	p, err := r.cloud.Peer(inv, g, l)
 	if err != nil {
 		return err
@@ -599,15 +597,11 @@ func (r *reconciler) peer(ctx context.Context, g *api.NektarGateway, inv *tgwcon
 		return tgwconnect.ErrConflict
 	}
 	if !t.DeletionTimestamp.IsZero() {
-		if err := r.withdraw(ctx, l, false); err != nil {
-			return err
-		}
-		// The Gateway can disappear before this assignment is recreated.
-		return r.removeHost(ctx, l, false)
+		return r.withdraw(ctx, l, t.DeletionTimestamp.Time, false)
 	}
 	g.Status.Assigned++
-	if current(&t, "HostObserved") {
+	if readyTunnel(&t) {
 		g.Status.Observed++
 	}
-	return r.publish(ctx, g, n, l, &t, p.Established(), snapshot, configs)
+	return r.publish(ctx, g, n, l, &t, p.Established(), snapshot)
 }

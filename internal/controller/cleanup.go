@@ -7,6 +7,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -15,7 +16,10 @@ import (
 	"github.com/dvzrio/nektar/internal/aws/tgwconnect"
 )
 
-const replacementGrace = 30 * time.Second
+const (
+	replacementGrace = 30 * time.Second
+	withdrawalGrace  = 30 * time.Second
+)
 
 // Approval on the cluster-scoped reservation is bound
 // to its UID so reusing a /29 cannot transfer authorization.
@@ -59,8 +63,12 @@ func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv 
 		}
 		return r.recordPeer(ctx, l, p)
 	}
-	if g.DeletionTimestamp == nil && !l.Status.Draining {
-		l.Status.Draining = true
+	since := l.Status.DrainingSince
+	if since == nil {
+		since = g.DeletionTimestamp
+	}
+	if since == nil {
+		l.Status.DrainingSince = new(metav1.Now())
 		if err := r.Status().Update(ctx, l); err != nil {
 			return err
 		}
@@ -73,10 +81,7 @@ func (r *reconciler) removeLease(ctx context.Context, g *api.NektarGateway, inv 
 	if lost {
 		ctrl.LoggerFrom(ctx).Info("Explicitly abandoning unverified node cleanup", "node", l.Spec.NodeRef, "leaseUID", l.UID, "peer", l.Status.ConnectPeerID)
 	}
-	if err := r.withdraw(ctx, l, lost); err != nil {
-		return err
-	}
-	if err := r.removeHost(ctx, l, lost); err != nil {
+	if err := r.withdraw(ctx, l, since.Time, lost); err != nil {
 		return err
 	}
 	switch {
@@ -153,12 +158,29 @@ func (r *reconciler) removeAttachment(ctx context.Context, g *api.NektarGateway,
 	return errPending
 }
 
-// Retain the assignment until its exact host generation acknowledges removal.
-func (r *reconciler) removeHost(ctx context.Context, l *api.NektarAddressLease, lost bool) error {
+// Only consult a speaker on the original node with its verified address.
+func (r *reconciler) checkWithdrawal(ctx context.Context, l *api.NektarAddressLease, t *api.NektarTunnel) error {
+	var node corev1.Node
+	if r.reader.Get(ctx, client.ObjectKey{Name: l.Spec.NodeRef.Name}, &node) != nil || !matchesHost(&node, l) {
+		return nil
+	}
+	settings, err := r.bgp.Settings(ctx, r.ciliumNamespace)
+	if err != nil {
+		return nil
+	}
+	return settings.Metrics(ctx, l.Spec.ApplianceOuterAddress, l, t.Spec).CheckRoutes(node.Name, 0)
+}
+
+// Withdraw the selector, remove only this BGP instance, then wait for the
+// Agent to acknowledge removal of the exact host assignment.
+func (r *reconciler) withdraw(ctx context.Context, l *api.NektarAddressLease, since time.Time, lost bool) error {
+	if err := r.bgp.Unpublish(ctx, l); err != nil {
+		return err
+	}
 	var t api.NektarTunnel
 	err := r.reader.Get(ctx, client.ObjectKey{Name: tunnelName(l)}, &t)
 	if apierrors.IsNotFound(err) {
-		return nil
+		return r.bgp.Remove(ctx, l, lost)
 	}
 	if err != nil {
 		return err
@@ -168,6 +190,16 @@ func (r *reconciler) removeHost(ctx context.Context, l *api.NektarAddressLease, 
 		t.Spec.AWS.ConnectPeerID != l.Status.ConnectPeerID || t.Spec.AWS.ConnectAttachmentID != l.Spec.ConnectAttachmentID ||
 		t.Spec.AWS.ApplianceOuterAddress != l.Spec.ApplianceOuterAddress || t.Spec.AWS.TransitGatewayOuterAddress != l.Status.TransitGatewayOuterAddress {
 		return tgwconnect.ErrConflict
+	}
+	// Give a speaker still advertising prefixes time to drain. Closing
+	// the BGP instance also withdraws routes if counters never converge.
+	if !lost && t.Spec.DesiredState == "Present" && time.Since(since) < withdrawalGrace {
+		if err := r.checkWithdrawal(ctx, l, &t); err != nil {
+			return err
+		}
+	}
+	if err := r.bgp.Remove(ctx, l, lost); err != nil {
+		return err
 	}
 	switch {
 	case t.Spec.DesiredState != "Absent":

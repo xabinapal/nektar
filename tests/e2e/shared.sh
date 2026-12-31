@@ -121,7 +121,7 @@ partner_unchanged() {
     [ "$before" = "$(witness partner)" ]
 }
 
-# Compare cloud and host identities and session start times, not just counts.
+# Compare the same peers, links and BGP connections across a sibling change.
 witness() (
     side "$1"
     paths=4
@@ -131,16 +131,16 @@ witness() (
     else
         prefixes "$common" "$partner" || exit 1
     fi
-    snapshot=$(kubectl get nektartunnels,ciliumbgpnodeconfigs -o json | jq -ceS --argjson peers "$active_peers" '
-        [.items[] | select(.kind=="NektarTunnel") | . as $t |
+    snapshot=$(kubectl get nektartunnels -o json | jq -ceS --argjson peers "$active_peers" '
+        [.items[] | . as $t |
             select(any($peers[]; .ID==$t.spec.aws.connectPeerID and .NodeUID==$t.spec.nodeRef.uid
                 and .GatewayUID==$t.spec.gatewayRef.uid)) |
-            [.spec.nodeRef.name,.status.interface,.spec.gre.localAddress,.status.mtu,.metadata.uid]] as $links |
-        [.items[].status.bgpInstances[]?|select(.name|IN($peers[]|"nektar-"+.Lease)) | . as $instance |
-            .peers[]|select(.peeringState=="established" and .establishedTime!=null)|
-            [$instance.name,.name,.establishedTime]] as $sessions |
-        select(($sessions|length)==4 and ($links|length)==2) | [$peers,($links|sort),($sessions|sort)]') || exit 1
+            [.spec.nodeRef.name,.status.interface,.spec.gre.localAddress,.status.mtu,.metadata.uid]] |
+        select(length==2) | [$peers,sort]') || exit 1
     echo "$snapshot"
+    # Each passive BGP socket has a stable cookie, even without Cilium status.
+    router ss -Htne state established sport = :179 |
+        jq -Rsec '[scan("sk:[0-9a-f]+")] | sort | select(length==4)' || exit 1
     echo "$snapshot" | jq -r '.[1][] | .[:4] | @tsv' |
     while read -r worker_node device inside mtu; do
         link_index "$client_net.0/24" || exit 1

@@ -188,16 +188,16 @@ rejections() {
     kubectl patch nektargateway lab --type=merge -p '{"spec":{"placement":{"replicas":4}}}'
     reason AWSAccessDenied
     kubectl get nektaraddressleases -o json | jq -e '
-        (.items | length)==5 and any(.items[]; .status.draining)' >/dev/null
+        (.items | length)==5 and any(.items[]; .status.drainingSince)' >/dev/null
     # Withdraw one survivor and restore it while the denied drain still holds
     # its reservation. The other three paths keep carrying continuous traffic.
-    survivor=$(kubectl get nektaraddressleases -o json | jq -er '[.items[] | select(.status.draining!=true)][0].spec.nodeRef.name')
+    survivor=$(kubectl get nektaraddressleases -o json | jq -er '[.items[] | select(.status.drainingSince==null)][0].spec.nodeRef.name')
     placement 4 "$(echo "$protected" | jq -c --arg node "$survivor" '.+[$node]')"
     wait_for paths_ready 3
     placement 4 "$protected"
     wait_for paths_ready 4
     check_traffic
-    kubectl get nektaraddressleases -o json | jq -e '(.items|length)==5 and any(.items[]; .status.draining)' >/dev/null
+    kubectl get nektaraddressleases -o json | jq -e '(.items|length)==5 and any(.items[]; .status.drainingSince)' >/dev/null
     fault
     kubectl label service echo retry-
     wait_for settled
@@ -267,7 +267,7 @@ settled() {
     wanted=${1:-4}
     healthy "$wanted" && inventory | jq -e --argjson n "$wanted" '(.Peers|length)==$n' >/dev/null &&
         kubectl get nektaraddressleases -o json | jq -e --argjson n "$wanted" '
-        (.items|length)==$n and all(.items[]; .status.unavailableSince==null and .status.draining!=true)' >/dev/null
+        (.items|length)==$n and all(.items[]; .status.unavailableSince==null and .status.drainingSince==null)' >/dev/null
 }
 
 # Stop just one Agent. The Node and its Cilium sessions remain up.

@@ -417,11 +417,8 @@ func TestCompetingReservations(t *testing.T) {
 		if release == nil || errors.Is(release, errPending) {
 			t.Fatalf("did not release %s before %s", loser.UID, winner.UID)
 		}
-		for _, draining := range []bool{false, true} {
-			leases[1].Status.Draining = draining
-			if !errors.Is(reservationConflict(winner.Spec, winner, leases, nil), want) {
-				t.Fatalf("did not preserve %s while draining %s", winner.UID, loser.UID)
-			}
+		if err := reservationConflict(winner.Spec, winner, leases, nil); !errors.Is(err, want) {
+			t.Fatalf("winner %s while %s is reserved: got %v, want %v", winner.UID, loser.UID, err, want)
 		}
 		if reservationConflict(winner.Spec, winner, leases[:1], nil) != nil {
 			t.Fatal("blocked surviving reservation")

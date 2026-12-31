@@ -376,7 +376,7 @@ hold_route() {
 held_route() (
     name=$(echo "$tunnel" | jq -r .metadata.name)
     inside=$(echo "$tunnel" | jq -r .spec.gre.localAddress)
-    kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=WaitingForRoutes nektargateway/lab --timeout=60s
+    kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="AssignmentsResolved")].reason}'=BGPConflict nektargateway/lab --timeout=60s
     kubectl wait --for=delete "ciliumbgpadvertisement/$instance" --timeout=30s
     routes=$(router birdc show route all)
     echo "$routes" | awk -v ip="$inside" '$1=="bgp_next_hop:" && $2==ip {found=1} END {exit !found}'

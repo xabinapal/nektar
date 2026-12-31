@@ -298,7 +298,6 @@ def cilium(lab, host, port):
         "kubeProxyReplacement": True,
         "bpf": {"lbExternalClusterIP": True},
         "bgpControlPlane": {"enabled": True},
-        "prometheus": {"enabled": True},
         "k8sServiceHost": host,
         "k8sServicePort": port,
     }

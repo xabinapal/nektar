@@ -13,24 +13,29 @@ import (
 	"github.com/dvzrio/nektar/internal/services"
 )
 
-// A failed list is not an empty selection. Keep the known revocations
-// separate from the groups whose endpoint state could not be read.
-type selection struct {
+// Publication uses one Service selection and Cilium selector snapshot per
+// pass. Keep known revocations separate from incomplete discovery.
+type publication struct {
 	rows       []services.Resolved
 	listFailed bool
 	unread     map[string]bool
 	settings   cilium.Settings
+	selectors  cilium.Selectors
+	handoff    bool
 }
 
-func (r *reconciler) services(ctx context.Context, g *api.NektarGateway) (selection, error) {
-	var result selection
+func (r *reconciler) services(ctx context.Context, g *api.NektarGateway) (*publication, error) {
+	result := &publication{}
 	intent := g.Spec.Services
-	if intent == nil || g.DeletionTimestamp != nil {
+	if g.DeletionTimestamp != nil {
 		return result, nil
 	}
 	// A failed policy read blocks new grants, but we can still revoke old ones.
 	var pending error
 	result.settings, pending = r.bgp.Settings(ctx, r.ciliumNamespace)
+	if intent == nil {
+		return result, nil
+	}
 	var all corev1.ServiceList
 	err := r.reader.List(ctx, &all)
 	if err != nil {

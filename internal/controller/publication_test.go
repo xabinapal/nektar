@@ -43,7 +43,7 @@ func TestRetainGrants(t *testing.T) {
 	intent := &api.GatewayServices{Namespaces: []string{"payments"}, Addresses: []string{"ClusterIP", "LoadBalancerIP"}}
 	row := services.Resolved{Key: apiKey, UID: "prior", IPv4: []string{"10.96.0.1"}, Policy: "Cluster", Ready: true}
 	grants := cilium.Grants{apiKey: row.Fingerprint(), other: "orders", lb: "vip"}
-	s := selection{listFailed: true, settings: cilium.Settings{"bpf-lb-external-clusterip": "true"}}
+	s := publication{listFailed: true, settings: cilium.Settings{"bpf-lb-external-clusterip": "true"}}
 	if keep := s.retained(intent, "edge", grants); !maps.Equal(keep, cilium.Grants{apiKey: grants[apiKey], lb: "vip"}) {
 		t.Fatal(keep)
 	}
@@ -51,7 +51,7 @@ func TestRetainGrants(t *testing.T) {
 	if keep := s.retained(intent, "edge", grants); !maps.Equal(keep, cilium.Grants{lb: "vip"}) {
 		t.Fatal(keep)
 	}
-	s = selection{rows: []services.Resolved{row}}
+	s = publication{rows: []services.Resolved{row}}
 	for _, change := range []func(*services.Resolved){
 		func(r *services.Resolved) { r.UID = "recreated" },
 		func(r *services.Resolved) { r.IPv4 = []string{"10.96.0.2"} },
@@ -66,7 +66,7 @@ func TestRetainGrants(t *testing.T) {
 		}
 	}
 	row.Ready = false
-	s = selection{rows: []services.Resolved{row}, unread: map[string]bool{"payments": true}}
+	s = publication{rows: []services.Resolved{row}, unread: map[string]bool{"payments": true}}
 	if keep := s.retained(intent, "edge", grants); !maps.Equal(keep, cilium.Grants{apiKey: grants[apiKey]}) {
 		t.Fatal(keep)
 	}
@@ -94,56 +94,54 @@ func TestMissingDevicePolicy(t *testing.T) {
 	}
 }
 
-func TestWriteGrants(t *testing.T) {
-	ctx := t.Context()
-	g, _ := cluster()
-	g.Spec.Services = &api.GatewayServices{Selector: metav1.LabelSelector{MatchLabels: map[string]string{"publish": "yes"}}}
-	l := &api.NektarAddressLease{ObjectMeta: metav1.ObjectMeta{Name: "edge", UID: "lease"}}
-	scheme := runtime.NewScheme()
-	if err := api.AddToScheme(scheme); err != nil {
+func TestSessionAdmission(t *testing.T) {
+	a, b := services.Key{Name: "unchanged"}, services.Key{Name: "recreated"}
+	previous := &cilium.Advertisement{Admitted: cilium.Grants{a: "a", b: "old"}}
+	want := cilium.Grants{a: "a", b: "new", {Name: "additional"}: "c"}
+	both := []string{"169.254.1.2", "169.254.1.3"}
+	unchanged := cilium.Grants{a: "a"}
+	for _, tc := range []struct {
+		live, reported, remote []string
+		source                 string
+		grants                 cilium.Grants
+	}{
+		{nil, nil, nil, "", unchanged},
+		{nil, nil, both, "TransitGateway", want},
+		{nil, both[:1], both, "CiliumStatus", unchanged},
+		{nil, both[:0], both, "CiliumStatus", nil},
+		{both[:0], both, both, "CiliumMetrics", nil},
+	} {
+		up, source := sessions(tc.live, tc.reported, tc.remote)
+		if got := admit(maps.Clone(want), previous, up); source != tc.source || !maps.Equal(got, tc.grants) {
+			t.Errorf("got %s grants %v, want %s grants %v", source, got, tc.source, tc.grants)
+		}
+	}
+}
+
+func TestHandoff(t *testing.T) {
+	status := api.BGPStatus{Node: "edge", Established: []string{"169.254.1.2", "169.254.1.3"}, ExpectedIPv4: 1}
+	if err := checkHandoff(status, false, nil, cilium.Metrics{}); !errors.Is(err, cilium.ErrPending) {
+		t.Fatal("retired before reading back the replacement grants")
+	}
+	if err := checkHandoff(status, true, nil, cilium.Metrics{Advertised: []int32{1, 0}}); !errors.Is(err, cilium.ErrObservation) {
+		t.Fatal("ignored a missing route on one neighbor")
+	}
+	if err := checkHandoff(status, true, nil, cilium.Metrics{}); err != nil {
 		t.Fatal(err)
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(l).WithObjects(l).Build()
-	r := reconciler{Client: c, bgp: cilium.Client{Reader: c, Writer: c}}
-	a := services.Key{Namespace: "a", Name: "api", AddressType: "ClusterIP"}
-	b := services.Key{Namespace: "b", Name: "api", AddressType: "ClusterIP"}
-	one := cilium.Grants{a: (services.Resolved{UID: "a"}).Fingerprint()}
-	both := maps.Clone(one)
-	both[b] = (services.Resolved{UID: "b"}).Fingerprint()
-	up := []string{"169.254.1.2", "169.254.1.3"}
-	var prior *cilium.Advertisement
-	for _, tc := range []struct {
-		name       string
-		sessions   []string
-		want, keep cilium.Grants
-		conflict   bool
-	}{
-		{"one cannot start", up[:1], one, nil, false},
-		{"checkpoint fails", up, one, nil, true},
-		{"first publication", up, one, one, false},
-		{"missing status cannot expand", nil, both, one, false},
-		{"one cannot expand", up[:1], both, one, false},
-		{"zero withdraws", up[:0], both, nil, false},
-		{"both readmit", up, both, both, false},
-	} {
-		if err := c.Get(ctx, client.ObjectKeyFromObject(l), l); err != nil {
-			t.Fatal(err)
-		}
-		if tc.conflict {
-			l.ResourceVersion = "1"
-		}
-		err := r.writeGrants(ctx, &g, l, prior, maps.Clone(tc.want), tc.sessions)
-		if tc.conflict && !apierrors.IsConflict(err) || !tc.conflict && err != nil && !errors.Is(err, cilium.ErrPending) {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		got, err := r.bgp.Advertisement(ctx, l, g.Spec.Services, nil)
-		if err != nil || (got == nil) != (tc.keep == nil) || got != nil && !maps.Equal(got.Admitted, tc.keep) {
-			t.Fatalf("%s: %+v, %v", tc.name, got, err)
-		}
-		prior = got
-		if err := c.Get(ctx, client.ObjectKeyFromObject(l), l); err != nil || got != nil && !l.Status.Published {
-			t.Fatalf("%s: missing checkpoint: %v", tc.name, err)
-		}
+	if err := checkHandoff(status, true, []string{}, cilium.Metrics{}); !errors.Is(err, errPending) {
+		t.Fatal("retired while Connect reported both replacement sessions down")
+	}
+	if err := checkHandoff(status, true, status.Established, cilium.Metrics{}); err != nil {
+		t.Fatal(err)
+	}
+	status.Established = status.Established[:1]
+	if err := checkHandoff(status, true, nil, cilium.Metrics{}); !errors.Is(err, cilium.ErrPending) {
+		t.Fatal("retired with one replacement session")
+	}
+	status.ExpectedIPv4 = 0
+	if err := checkHandoff(status, true, []string{}, cilium.Metrics{}); err != nil {
+		t.Fatal("waited for sessions on a node with no addresses to advertise")
 	}
 }
 
@@ -154,7 +152,6 @@ func TestRevokeBeforeDiscovery(t *testing.T) {
 	l := nodeLease(&nodes[0])
 	l.Name, l.UID = "one", "one"
 	l.Spec.GatewayRef = gatewayRef(&g)
-	l.Status.Published = true
 	l.Status.ConnectPeerID = "peer"
 	l.Spec.ConnectAttachmentID = "attachment"
 	g.Spec.AWS.TransitGatewayConnect.RouteTables = &api.RouteTables{Association: "return", Propagation: []string{"allowed"}}
@@ -216,7 +213,7 @@ func TestRevokeBeforeDiscovery(t *testing.T) {
 			t.Fatalf("%s: expected %v, got %+v, %v", cause, want, got, syncErr)
 		}
 		var saved api.NektarAddressLease
-		if err := c.Get(ctx, client.ObjectKeyFromObject(l), &saved); err != nil || !saved.Status.Published || !saved.Status.UnavailableSince.Equal(l.Status.UnavailableSince) {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(l), &saved); err != nil || saved.Status.ConnectPeerID != l.Status.ConnectPeerID || !saved.Status.UnavailableSince.Equal(l.Status.UnavailableSince) {
 			t.Fatalf("%s: changed lease during failed discovery: %+v, %v", cause, saved.Status, err)
 		}
 	}

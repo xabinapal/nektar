@@ -28,7 +28,7 @@ const (
 var (
 	ErrConflict    = errors.New("conflicting Cilium BGP configuration")
 	ErrPending     = errors.New("waiting for Cilium BGP configuration")
-	ErrObservation = errors.New("waiting for current IPv4 route counts from both Cilium BGP neighbors")
+	ErrObservation = errors.New("waiting for advertised IPv4 routes to converge")
 )
 
 type Client struct {
@@ -323,6 +323,11 @@ func (r Client) observed(ctx context.Context, cfg *unstructured.Unstructured, l 
 }
 
 func (r Client) Remove(ctx context.Context, l *api.NektarAddressLease, lost bool) error {
+	// A foreign advertisement selecting this lease can keep routes live
+	// even after the owned advertisement has been removed.
+	if err := r.checkAdvertisements(ctx, l); err != nil {
+		return err
+	}
 	m, err := r.members(ctx, l.Spec.NodeRef)
 	if err != nil {
 		return err

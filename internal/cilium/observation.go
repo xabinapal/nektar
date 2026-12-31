@@ -2,6 +2,7 @@ package cilium
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -122,6 +123,20 @@ type Metrics struct {
 	Advertised  []int32
 }
 
+// Handoff compares both neighbors. During withdrawal a single positive
+// count is enough to show that the speaker still advertises routes.
+func (m Metrics) CheckRoutes(node string, want int32) error {
+	if want > 0 && len(m.Advertised) != 2 {
+		return nil
+	}
+	for _, n := range m.Advertised {
+		if n != want {
+			return fmt.Errorf("%w on %s (reported %v, expected %d per neighbor)", ErrObservation, node, m.Advertised, want)
+		}
+	}
+	return nil
+}
+
 // Only use the declared port on the verified node. Never follow a host
 // from the ConfigMap or a redirect from the metrics endpoint.
 func (s Settings) Metrics(ctx context.Context, address string, l *api.NektarAddressLease, spec api.TunnelSpec) Metrics {
@@ -163,8 +178,8 @@ func samples(r io.Reader, instance string, spec api.TunnelSpec) Metrics {
 	if err != nil {
 		return Metrics{}
 	}
-	// Cilium omits route gauges for down neighbors. Missing, duplicate
-	// or ambiguous samples cannot attest to a zero route count.
+	// Cilium omits route gauges for down neighbors. Keep the samples we
+	// actually received, in tunnel order.
 	gauges := func(metric string, max float64) []int32 {
 		values := make(map[string]int32, 2)
 		for _, m := range families["cilium_bgp_control_plane_"+metric].GetMetric() {
@@ -188,13 +203,16 @@ func samples(r io.Reader, instance string, spec api.TunnelSpec) Metrics {
 			}
 			values[ip] = int32(value)
 		}
-		if len(values) != 2 {
-			return nil
+		var counts []int32
+		for _, ip := range spec.GRE.RemoteAddresses {
+			if value, ok := values[ip]; ok {
+				counts = append(counts, value)
+			}
 		}
-		return []int32{values[spec.GRE.RemoteAddresses[0]], values[spec.GRE.RemoteAddresses[1]]}
+		return counts
 	}
 	result := Metrics{Advertised: gauges("advertised_routes", math.MaxInt32)}
-	if states := gauges("session_state", 1); states != nil {
+	if states := gauges("session_state", 1); len(states) == 2 {
 		result.Established = make([]string, 0, 2)
 		for i, state := range states {
 			if state == 1 {

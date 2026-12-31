@@ -106,6 +106,14 @@ func TestSpeakerMetrics(t *testing.T) {
 	}
 	up := sample(session, 2, 1) + sample(session, 3, 1)
 	withdrawn := sample(routes, 2, 0) + sample(routes, 3, 0)
+	partial := sample(session, 2, 0) + sample(session, 3, 1) + sample(routes, 3, 1)
+	one := samples(strings.NewReader(header+partial), "peer", spec)
+	if !slices.Equal(one.Established, spec.GRE.RemoteAddresses[1:]) {
+		t.Fatal(one.Established)
+	}
+	if one.CheckRoutes("edge", 0) == nil || one.CheckRoutes("edge", 2) != nil {
+		t.Fatalf("one positive counter should delay only withdrawal, got %+v", one)
+	}
 	for _, tc := range []struct {
 		data   string
 		active []string
@@ -113,7 +121,7 @@ func TestSpeakerMetrics(t *testing.T) {
 	}{
 		{up + withdrawn, spec.GRE.RemoteAddresses, []int32{0, 0}},
 		{up + sample(routes, 3, 3) + sample(routes, 2, 2), spec.GRE.RemoteAddresses, []int32{2, 3}},
-		{sample(session, 2, 0) + sample(session, 3, 1) + sample(routes, 3, 1), spec.GRE.RemoteAddresses[1:], nil},
+		{sample(session, 2, 1), nil, nil},
 		{sample(session, 2, 0) + sample(session, 3, 0), []string{}, nil},
 		{up + sample(session, 3, 0) + withdrawn + sample(routes, 3, 0), nil, nil},
 		{strings.ReplaceAll(up+withdrawn, "peer", "other"), nil, nil},

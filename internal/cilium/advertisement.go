@@ -32,6 +32,14 @@ type Advertisement struct {
 	exact    bool
 }
 
+// Matches requires the live selector and the recorded Service identities.
+func (a *Advertisement) Matches(grants Grants) bool {
+	if len(grants) == 0 {
+		return a == nil
+	}
+	return a != nil && a.exact && maps.Equal(a.Admitted, grants)
+}
+
 // One namespace and one address kind per rule prevent a cross product
 // between the names and namespaces selected by a gateway.
 func serviceSpec(intent *api.GatewayServices, grants Grants) (object, error) {
@@ -142,14 +150,11 @@ func (r Client) Advertisement(ctx context.Context, l *api.NektarAddressLease, in
 }
 
 func (r Client) Advertise(ctx context.Context, intent *api.GatewayServices, l *api.NektarAddressLease, current *Advertisement, grants Grants) error {
-	if len(grants) == 0 {
-		if current == nil {
-			return nil
-		}
-		return r.deleteOwned(ctx, current.source)
-	}
-	if current != nil && current.exact && maps.Equal(current.Admitted, grants) {
+	if current.Matches(grants) {
 		return nil
+	}
+	if len(grants) == 0 {
+		return r.deleteOwned(ctx, current.source)
 	}
 	spec, err := serviceSpec(intent, grants)
 	if err != nil {

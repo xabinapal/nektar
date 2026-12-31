@@ -21,7 +21,7 @@ func readyTunnel(t *api.NektarTunnel) bool {
 	return current(t, "HostObserved") && t.Status.Interface != ""
 }
 
-func (s selection) retained(intent *api.GatewayServices, node string, prior cilium.Grants) cilium.Grants {
+func (s *publication) retained(intent *api.GatewayServices, node string, prior cilium.Grants) cilium.Grants {
 	keep := make(cilium.Grants)
 	if s.listFailed {
 		// The live rules have already been checked against the exact selector.
@@ -43,7 +43,7 @@ func (s selection) retained(intent *api.GatewayServices, node string, prior cili
 }
 
 // Restrict every lease before cloud discovery. Never widen a grant here.
-func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, leases []api.NektarAddressLease, hosts map[types.UID]path, snapshot selection, configs *cilium.Selectors) error {
+func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, leases []api.NektarAddressLease, hosts map[types.UID]path, snapshot *publication) error {
 	selector, invalid := metav1.LabelSelectorAsSelector(&g.Spec.Placement.NodeSelector)
 	var pending error
 	for i := range leases {
@@ -70,11 +70,11 @@ func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, leases 
 		drift := slices.ContainsFunc(g.Status.Attachments, func(ref api.AttachmentStatus) bool {
 			return ref.ID == l.Spec.ConnectAttachmentID && !tablesMatch(ref, g.Spec.AWS.TransitGatewayConnect.RouteTables)
 		})
-		if invalid == nil && l.Status.Published && !l.Status.Draining && l.Status.UnavailableSince == nil && !drift && ready &&
+		if invalid == nil && l.Status.DrainingSince == nil && l.Status.UnavailableSince == nil && !drift && ready &&
 			reservationConflict(l.Spec, l, leases, nil) == nil && (host.node == nil || selector.Matches(labels.Set(host.node.Labels))) {
 			keep = snapshot.retained(g.Spec.Services, l.Spec.NodeRef.Name, u.Admitted)
 			if len(keep) > 0 && host.node != nil && host.tunnel != nil {
-				up, err := r.bgp.Inspect(ctx, host.node, l, host.tunnel, configs)
+				up, err := r.bgp.Inspect(ctx, host.node, l, host.tunnel, &snapshot.selectors)
 				switch {
 				case errors.Is(err, cilium.ErrConflict), sessionsDown(up):
 					keep = nil
@@ -90,7 +90,7 @@ func (r *reconciler) restrict(ctx context.Context, g *api.NektarGateway, leases 
 	return pending
 }
 
-func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, remote []string, snapshot selection, configs *cilium.Selectors) error {
+func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev1.Node, l *api.NektarAddressLease, t *api.NektarTunnel, remote []string, snapshot *publication) error {
 	if !readyTunnel(t) {
 		return r.bgp.Unpublish(ctx, l)
 	}
@@ -105,7 +105,7 @@ func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev
 			}
 		}
 	}
-	reported, err := r.bgp.Configure(ctx, n, l, t, configs)
+	reported, err := r.bgp.Configure(ctx, n, l, t, &snapshot.selectors)
 	if err != nil {
 		if errors.Is(err, cilium.ErrConflict) {
 			if withdraw := r.bgp.Unpublish(ctx, l); withdraw != nil {
@@ -124,19 +124,36 @@ func (r *reconciler) publish(ctx context.Context, g *api.NektarGateway, n *corev
 	if err != nil {
 		return err
 	}
-	var prior cilium.Grants
-	if existing != nil {
-		prior = existing.Admitted
-	}
-	// Check the speaker on admission or when status reporting is disabled.
-	var live []string
-	if reported == nil || len(reported) == 2 && len(grants) > 0 && !maps.Equal(grants, prior) {
-		live = snapshot.settings.Metrics(ctx, internalIP(n), l, t.Spec).Established
+	// A planned handoff requires a readback of the exact grants. A write
+	// in this pass cannot confirm that the replacement is serving them.
+	matched := existing.Matches(grants)
+	checkRoutes := expected > 0 && (snapshot.handoff || !matched)
+	var live cilium.Metrics
+	if reported == nil || len(reported) == 2 && checkRoutes {
+		live = snapshot.settings.Metrics(ctx, internalIP(n), l, t.Spec)
 	}
 	status := api.BGPStatus{Node: n.Name, ExpectedIPv4: expected}
-	status.Established, status.SessionSource = sessions(live, reported, remote)
+	status.Established, status.SessionSource = sessions(live.Established, reported, remote)
 	g.Status.BGP = append(g.Status.BGP, status)
-	return r.writeGrants(ctx, g, l, existing, grants, status.Established)
+	grants = admit(grants, existing, status.Established)
+	if err := r.bgp.Advertise(ctx, g.Spec.Services, l, existing, grants); err != nil {
+		return err
+	}
+	if snapshot.handoff {
+		if err := checkHandoff(status, matched, remote, live); err != nil {
+			return err
+		}
+	}
+	if len(status.Established) == 0 {
+		return nil
+	}
+	for i := range g.Status.Services {
+		s := &g.Status.Services[i]
+		if _, ok := grants[services.Key{Namespace: s.Namespace, Name: s.Name, AddressType: s.AddressType}]; ok {
+			s.ConfiguredPaths++
+		}
+	}
+	return nil
 }
 
 // Only fall back when a source has no report. An empty report means
@@ -157,53 +174,26 @@ func sessionsDown(up []string) bool {
 	return up != nil && len(up) == 0
 }
 
-func (r *reconciler) writeGrants(ctx context.Context, g *api.NektarGateway, l *api.NektarAddressLease, existing *cilium.Advertisement, grants cilium.Grants, up []string) error {
-	switch {
-	case sessionsDown(up):
-		grants = nil
-	case len(up) < 2:
-		// With one neighbor or no observations, never widen a grant.
-		maps.DeleteFunc(grants, func(k services.Key, v string) bool { return existing == nil || existing.Admitted[k] != v })
-	}
-	if len(grants) == 0 {
-		return r.bgp.Advertise(ctx, g.Spec.Services, l, existing, nil)
-	}
-	// Persist the obligation before the first write, including a lost reply.
-	if !l.Status.Published {
-		l.Status.Published = true
-		if err := r.Status().Update(ctx, l); err != nil {
-			return err
-		}
-	}
-	if err := r.bgp.Advertise(ctx, g.Spec.Services, l, existing, grants); err != nil {
-		return err
-	}
-	if up == nil {
+// One neighbor or unknown state can retain unchanged grants.
+func admit(grants cilium.Grants, previous *cilium.Advertisement, up []string) cilium.Grants {
+	if sessionsDown(up) {
 		return nil
 	}
-	for i := range g.Status.Services {
-		s := &g.Status.Services[i]
-		if _, ok := grants[services.Key{Namespace: s.Namespace, Name: s.Name, AddressType: s.AddressType}]; ok {
-			s.ConfiguredPaths++
-		}
+	if len(up) < 2 {
+		maps.DeleteFunc(grants, func(k services.Key, v string) bool { return previous == nil || previous.Admitted[k] != v })
 	}
-	return nil
+	return grants
 }
 
-// Remove the selector first. Wait for Cilium to release its per-node BGP
-// instance before permitting the Agent to dismantle the GRE link.
-func (r *reconciler) withdraw(ctx context.Context, l *api.NektarAddressLease, lost bool) error {
-	if err := r.bgp.Unpublish(ctx, l); err != nil {
-		return err
+func checkHandoff(status api.BGPStatus, matched bool, remote []string, live cilium.Metrics) error {
+	if status.ExpectedIPv4 == 0 {
+		return nil
 	}
-	if l.Status.Published && !lost {
-		if err := r.confirmRoutes(ctx, l, 0); err != nil {
-			return err
-		}
-		l.Status.Published = false
-		if err := r.Status().Update(ctx, l); err != nil {
-			return err
-		}
+	if !matched || len(status.Established) != 2 {
+		return fmt.Errorf("%w and both replacement sessions on %s", cilium.ErrPending, status.Node)
 	}
-	return r.bgp.Remove(ctx, l, lost)
+	if remote != nil && len(remote) != 2 {
+		return fmt.Errorf("%w: Transit Gateway reports a BGP session down on %s", errPending, status.Node)
+	}
+	return live.CheckRoutes(status.Node, status.ExpectedIPv4)
 }

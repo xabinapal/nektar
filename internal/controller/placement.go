@@ -61,7 +61,7 @@ func failedPath(l *api.NektarAddressLease, t *api.NektarTunnel) bool {
 		return false
 	}
 	// Allow a new assignment to converge before looking for a replacement.
-	if !l.Status.Published && (t.CreationTimestamp.IsZero() || time.Since(t.CreationTimestamp.Time) < replacementGrace) {
+	if t.CreationTimestamp.IsZero() || time.Since(t.CreationTimestamp.Time) < replacementGrace {
 		return false
 	}
 	return !readyTunnel(t)
@@ -79,7 +79,7 @@ func (r *reconciler) observeHosts(ctx context.Context, g *api.NektarGateway, nod
 		}
 		// Independent tunnel evidence can still revoke a path when Nodes are unreadable.
 		available := node != nil || nodeErr != nil
-		if available && !l.Status.Draining && l.Status.ConnectPeerID != "" {
+		if available && l.Status.DrainingSince == nil && l.Status.ConnectPeerID != "" {
 			var t api.NektarTunnel
 			err := r.reader.Get(ctx, client.ObjectKey{Name: tunnelName(l)}, &t)
 			if client.IgnoreNotFound(err) != nil {
@@ -175,7 +175,7 @@ func incompatible(a, b api.AddressLeaseSpec, inv *tgwconnect.Inventory) error {
 }
 
 func claimed(l *api.NektarAddressLease) bool {
-	return l.Status.Creating || l.Status.ConnectPeerID != "" || l.Status.TransitGatewayOuterAddress != "" || l.Status.Published
+	return l.Status.Creating || l.Status.ConnectPeerID != "" || l.Status.TransitGatewayOuterAddress != ""
 }
 
 func earlier(a, b *api.NektarAddressLease) bool {
@@ -220,7 +220,7 @@ func reservationConflict(want api.AddressLeaseSpec, current *api.NektarAddressLe
 			if claimed(current) {
 				continue
 			}
-			if earlier(current, other) || other.Status.Draining || other.DeletionTimestamp != nil {
+			if earlier(current, other) || other.DeletionTimestamp != nil {
 				if err != nil {
 					// Keep the winner, but do not send its create until the
 					// losing reservation has actually been released.

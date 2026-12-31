@@ -89,7 +89,7 @@ func TestAdvertisementScope(t *testing.T) {
 		}
 	}
 	u.SetAnnotations(map[string]string{checkpoint: data})
-	if !maps.Equal(readAdvertisement(u, intent, nil).Admitted, grants) {
+	if !readAdvertisement(u, intent, nil).Matches(grants) {
 		t.Fatal("lost previous grants")
 	}
 	intent.Selector.MatchLabels["expose"] = "no"
@@ -136,7 +136,7 @@ func TestAdmissionSize(t *testing.T) {
 	ad, _ := json.Marshal(u)
 	st, _ := json.Marshal(status)
 	t.Logf("1000 prefixes: status %d, advertisement %d, annotation %d bytes", len(st), len(ad), len(data))
-	if len(data)+len(checkpoint) > 256<<10 || len(ad) > 1<<20 || len(st) > 1<<20 || !maps.Equal(readAdvertisement(u, intent, nil).Admitted, grants) {
+	if len(data)+len(checkpoint) > 256<<10 || len(ad) > 1<<20 || len(st) > 1<<20 || !readAdvertisement(u, intent, nil).Matches(grants) {
 		t.Fatal("invalid 1000-prefix publication")
 	}
 }
